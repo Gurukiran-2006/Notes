@@ -57,7 +57,7 @@ const login=async(req,res)=>{
      const user=await User.findOne({email});
      if(!user){
         return res.status(401).json({
-            message:"User not exists"
+            message:"Invalid Credentials"
         });
      }
 
@@ -74,11 +74,15 @@ const login=async(req,res)=>{
         {expiresIn:"7d"}
      );
 
-     res.cookie("token",token);
+     res.cookie("token",token,{
+        httpOnly:true,
+        secure:process.env.NODE_ENV==="production",
+        sameSite:"strict",
+        maxAge:7*24*60*60*1000
+     });
 
      res.json({
         message:"Login successfull",
-        token,
         user:{
             id:user._id,
             name:user.name,
@@ -95,10 +99,16 @@ const login=async(req,res)=>{
 };
 
 const logout=(req,res)=>{
-    res.cookie("token",null,
+    res.clearCookie("token",
         {
-            expiresIn:new Date(Date.now())
+            httpOnly:true,
+            secure:process.env.NODE_ENV==="production",
+            sameSite:"strict"
         });
-        res.send("logout successfull");
-}
+
+        res.json({
+            message:"logout successfull"
+        });
+};
+
 module.exports={signup,login,logout};

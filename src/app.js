@@ -1,5 +1,7 @@
 require("dotenv").config();
 
+const helmet=require("helmet");
+
 const express=require("express");
 const cors=require("cors");
 const connectDB=require("./config/database");
@@ -11,9 +13,34 @@ const authRouter=require("./routes/authRoutes");
 
 const notesRouter=require("./routes/notesRouter");
 
-app.use(cors());
+const rateLimit = require("express-rate-limit");
+
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    message: {
+        message: "Too many requests. Please try again later."
+    }
+});
+
+app.use("/auth/login", authLimiter);
+app.use("/auth/signup", authLimiter);
+
+app.use(helmet());
+
+app.use(cors({
+    origin:"http://localhost:5173",
+    credentials:true
+}));
 app.use(express.json());
 app.use(cookieParser());
+
+app.get("/health", (req, res) => {
+    res.json({
+        status: "OK",
+        message: "Notes API is running"
+    });
+});
 
 app.use("/auth",authRouter);
 

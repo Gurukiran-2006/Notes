@@ -17,7 +17,7 @@ const noteSchema=new mongoose.Schema({
     },
     tags:{
         type:[String],
-        default:""
+        default:[]
     },
     isPinned:{
         type:Boolean,
@@ -28,5 +28,11 @@ const noteSchema=new mongoose.Schema({
         timestamps:true
 }
 );
+
+noteSchema.index({
+    user: 1,
+    isPinned: -1,
+    createdAt: -1
+});
 
 module.exports=mongoose.model("Note",noteSchema);

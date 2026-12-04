@@ -17,7 +17,7 @@ const auth=(req,res,next)=>{
 
     }
     catch(err){
-        res.status(500).json({
+        res.status(401).json({
             message:"Invalid or Expired token"
         });
     }

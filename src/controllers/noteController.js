@@ -1,7 +1,9 @@
 const Note=require("../models/notes");
+const mongoose=require("mongoose");
 
 const createNotes=async(req,res)=>{
     try{
+
      const {title,content,tags}=req.body;
      if(!title){
         return res.status(400).json({
@@ -19,19 +21,25 @@ const createNotes=async(req,res)=>{
      res.status(201).json({note});
     }
     catch(err){
+        console.error(err);
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 }
 
 const getNotes=async(req,res)=>{
     try{
-        const {search,tags}=req.query;
+        const {search,tags,page=1,limit=10}=req.query;
+
+        const pageNumber=Math.max(1,parseInt(page) || 1);
+        const limitNumber=Math.min(50,Math.max(1,parseInt(limit) || 10));
+        const skip=(pageNumber-1)*limitNumber;
+
         const filter={ user:req.user.id};
 
         if(tags){
-            filter.tag=tags;
+            filter.tags=tags;
         }
         if(search){
             const escaped=search.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
@@ -42,21 +50,39 @@ const getNotes=async(req,res)=>{
             ];
         }
 
-       const notes=await Note.find({user:req.user.id}).sort({
+       const notes=await Note.find(filter).sort({
         isPinned:-1,
         createdAt:-1
-       });
-       res.json(notes);
+       })
+       .skip(skip).limit(limitNumber);
+
+       const totalNotes=await Note.countDocuments(filter);
+
+       res.json({
+        notes,
+        currentPage:pageNumber,
+        totalPages:Math.ceil(totalNotes/limitNumber),
+        totalNotes
+    });
+
     }
     catch(err){
+        console.error(err);
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 }
 
 const getNotesById=async (req,res)=>{
     try{
+
+        if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(400).json({
+            message: "Invalid note ID"
+        });
+    }
+
       const note=await Note.findOne({
         _id:req.params.id,
         user:req.user.id,
@@ -64,24 +90,38 @@ const getNotesById=async (req,res)=>{
 
       if(!note){
         return res.status(404).json({
-            message:"User not Found"
+            message:"Note not Found"
         });
       }
 
       res.json({note});
     }
     catch(err){
+        console.error(err);
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 }
 
 const updateNotes=async(req,res)=>{
     try{
+         if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(400).json({
+            message: "Invalid note ID"
+         });
+      }
+
        const {title,content,tags,isPinned}=req.body;
+
+       if (Object.keys(req.body).length === 0) {
+          return res.status(400).json({
+          message: "At least one field is required"
+        });
+     }
+
        if(title!==undefined && !title.trim()){
-        return res.status(404).json({
+        return res.status(400).json({
             message:"title cannot be empty"
         });
        }
@@ -92,15 +132,15 @@ const updateNotes=async(req,res)=>{
        },
 
        {
-        title,
-        content,
-        tags,
-        isPinned
+        ...(title!==undefined && {title}),
+        ...(content!==undefined && {content}),
+        ...(tags!==undefined && {tags}),
+        ...(isPinned!==undefined && {isPinned})
        },
 
        { 
         returnDocument:"after",
-        runValidator:true
+        runValidators:true
        }
     );
 
@@ -113,14 +153,21 @@ const updateNotes=async(req,res)=>{
     res.json({note});
     }
     catch(err){
+        console.error(err);
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 }
 
 const deleteNote=async(req,res)=>{
     try{
+        if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(400).json({
+            message: "Invalid note ID"
+        });
+    }
+
      const note=await Note.findOneAndDelete({
         _id:req.params.id,
         user:req.user.id
@@ -136,8 +183,9 @@ const deleteNote=async(req,res)=>{
 
     }
     catch(err){
+        console.error(err);
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 }

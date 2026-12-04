@@ -30,7 +30,9 @@ const createNotes=async(req,res)=>{
 
 const getNotes=async(req,res)=>{
     try{
-        const {search,tags,page=1,limit=10}=req.query;
+        const search=typeof req.query.search==="string"?req.query.search.trim():"";
+        const tags=typeof req.query.tags==="string"?req.query.tags:"";
+        const {page=1,limit=10}=req.query;
 
         const pageNumber=Math.max(1,parseInt(page) || 1);
         const limitNumber=Math.min(50,Math.max(1,parseInt(limit) || 10));

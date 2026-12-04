@@ -17,7 +17,8 @@ const rateLimit = require("express-rate-limit");
 
 const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 10,
+    limit:process.env.NODE_ENV === "production" ? 10 : 100,
+    skipSuccessfulRequests: true,
     message: {
         message: "Too many requests. Please try again later."
     }

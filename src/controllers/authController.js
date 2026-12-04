@@ -38,8 +38,13 @@ const signup=async(req,res)=>{
 
     }
     catch(err){
+        console.error(err);
+         if (err.code === 11000) {
+         return res.status(409).json({ message: "User Already Exists" });
+        }
+        
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 }
@@ -93,7 +98,7 @@ const login=async(req,res)=>{
     }
     catch(err){
         res.status(500).json({
-            message:err.message
+            message:"Internal Server Error"
         });
     }
 };

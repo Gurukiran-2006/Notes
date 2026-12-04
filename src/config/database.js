@@ -1,6 +1,8 @@
 const dns = require("dns");
 
+if(process.env.DNS_OVERRIDE === "true"){
 dns.setServers(["1.1.1.1", "8.8.8.8"]);
+}
 
 const mongoose=require("mongoose");
 

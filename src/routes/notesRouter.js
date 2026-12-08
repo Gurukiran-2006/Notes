@@ -4,18 +4,20 @@
 
     const {auth}=require("../middlewares/authMiddleware");
 
-    const {createNotes,getNotes,getNotesById,updateNotes,deleteNote}=require("../controllers/noteController");
+    const {createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote}=require("../controllers/noteController");
 
     const validate=require("../middlewares/validate");
     
-    const {createNoteSchema,updateNoteSchema}=require("../validators/notesValidator");
+    const {createNoteSchema,updateNoteSchema,shareNoteSchema}=require("../validators/notesValidator");
     
     router.use(auth);
 
     router.post("/",validate(createNoteSchema),createNotes);
     router.get("/",getNotes);
-    router.get("/:id",getNotesById);
-    router.patch("/:id",validate(updateNoteSchema),updateNotes);
-    router.delete("/:id",deleteNote);
+    router.get("/:id",loadNote("viewer"),getNotesById);
+    router.patch("/:id",loadNote("editor"),validate(updateNoteSchema),updateNotes);
+    router.delete("/:id",loadNote("owner"),deleteNote);
+    router.post("/:id/share",loadNote("owner"),validate(shareNoteSchema),shareNote);
+    router.delete("/:id/share/:userId",loadNote("owner"),unshareNote);
 
     module.exports=router;

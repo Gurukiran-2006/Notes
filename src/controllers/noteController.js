@@ -1,10 +1,11 @@
 const Note=require("../models/notes");
 const mongoose=require("mongoose");
+const User = require("../models/user");
 
 const createNotes=async(req,res)=>{
     try{
 
-     const {title,content,tags}=req.body;
+     const {title,content,tags,isPinned}=req.body;
      if(!title){
         return res.status(400).json({
             message:"title is Required"
@@ -12,10 +13,11 @@ const createNotes=async(req,res)=>{
      }
 
      const note=await Note.create({
+        owner:req.user.id,
         title,
         content,
         tags,
-        user:req.user.id
+        ispinned,
      });
 
      res.status(201).json({note});
@@ -38,18 +40,25 @@ const getNotes=async(req,res)=>{
         const limitNumber=Math.min(50,Math.max(1,parseInt(limit) || 10));
         const skip=(pageNumber-1)*limitNumber;
 
-        const filter={ user:req.user.id};
+        const filter={ 
+            $and:[
+                {$or :[{owner:req.user.id},{"collaborators.user":req.user.id}]},
+            ],
+            };
 
         if(tags){
-            filter.tags=tags;
+            filter.$and.push({tags});
         }
+
         if(search){
             const escaped=search.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 
-            filter.$or=[
+            filter.$and.push({
+                $or:[
                 {title:{$regex:escaped, $options:"i"}},
                 {content:{$regex:escaped, $options:"i"}},
-            ];
+                ],
+            });
         }
 
        const notes=await Note.find(filter).sort({
@@ -76,28 +85,11 @@ const getNotes=async(req,res)=>{
     }
 }
 
-const getNotesById=async (req,res)=>{
+const getNotesById =(req, res) => {
     try{
-
-        if (!mongoose.isValidObjectId(req.params.id)) {
-        return res.status(400).json({
-            message: "Invalid note ID"
-        });
+      res.json({ note: req.note, role: req.role });
     }
 
-      const note=await Note.findOne({
-        _id:req.params.id,
-        user:req.user.id,
-      });
-
-      if(!note){
-        return res.status(404).json({
-            message:"Note not Found"
-        });
-      }
-
-      res.json({note});
-    }
     catch(err){
         console.error(err);
         res.status(500).json({
@@ -130,7 +122,6 @@ const updateNotes=async(req,res)=>{
        const note=await Note.findOneAndUpdate(
         {
         _id:req.params.id,
-        user:req.user.id,
        },
 
        {
@@ -172,7 +163,6 @@ const deleteNote=async(req,res)=>{
 
      const note=await Note.findOneAndDelete({
         _id:req.params.id,
-        user:req.user.id
      });
      if(!note){
         return res.status(404).json({
@@ -192,4 +182,57 @@ const deleteNote=async(req,res)=>{
     }
 }
 
-module.exports={createNotes,getNotes,getNotesById,updateNotes,deleteNote};
+const shareNote=async (req,res)=>{
+    try{
+    const {email,role}=req.body;
+
+    const target=await User.findOne({email:email.toLowercase()});
+
+    if(!target){
+        return res.status(404).json({message:"User not exists"});
+    }
+   
+    if(string(target._id)===string(req.note.owner)){
+        return res.status(400).json({message:"owner already has full access"});
+    }
+
+    const existing=req.note.collaborators.find(
+        (c)=>string(c.user)===string(target._id)
+    );
+
+    if(existing){
+        existing.role=role;
+    }
+    else{
+        req.note.collaborators.push({user:target._id,role});
+    }
+
+    await req.note.save();
+    res.json({message:"Note Shared",collaborators:req.note.collaborators});
+}
+    catch(err){
+    console.error(err);
+    res.status(500).json({
+         message:"Internal Server Error"
+     });
+    }
+};
+
+const unshareNote=async(req,res)=>{
+    try{
+      req.note.collaborators=req.note.collaborators.filter(
+        (c)=>string(c.user)!==req.params.userId
+      );
+
+      await req.note.save();
+      res.json({message:"Access removed",collaborators:req.note.collaborators});
+    }
+    catch(err){
+    console.error(err);
+    res.status(500).json({
+        message:"Internal Server Error"
+    });
+    }
+};
+
+module.exports={createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote};

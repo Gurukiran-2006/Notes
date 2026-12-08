@@ -10,4 +10,9 @@ const updateNoteSchema=createNoteSchema.extend({
     isPinned:z.boolean().optional()
 }).partial();
 
-module.exports={createNoteSchema,updateNoteSchema};
+const shareNoteSchema = z.object({
+  email: z.string().trim().email("Invalid email"),
+  role: z.enum(["editor","viewer"]),
+});
+
+module.exports={createNoteSchema,updateNoteSchema,shareNoteSchema};

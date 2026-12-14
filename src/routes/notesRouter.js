@@ -6,8 +6,9 @@
 
     const {createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote}=require("../controllers/noteController");
 
+
     const validate=require("../middlewares/validate");
-    
+    const loadNote=require("../middlewares/loadNote");
     const {createNoteSchema,updateNoteSchema,shareNoteSchema}=require("../validators/notesValidator");
     
     router.use(auth);

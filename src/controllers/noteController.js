@@ -1,6 +1,7 @@
 const Note=require("../models/notes");
 const mongoose=require("mongoose");
 const User = require("../models/user");
+const {closeRoom}=require("../realtime/wsServer");
 
 const createNotes=async(req,res)=>{
     try{
@@ -17,7 +18,7 @@ const createNotes=async(req,res)=>{
         title,
         content,
         tags,
-        ispinned,
+        isPinned,
      });
 
      res.status(201).json({note});
@@ -106,7 +107,7 @@ const updateNotes=async(req,res)=>{
          });
       }
 
-       const {title,content,tags,isPinned}=req.body;
+       const {title,tags,isPinned}=req.body;
 
        if (Object.keys(req.body).length === 0) {
           return res.status(400).json({
@@ -126,7 +127,6 @@ const updateNotes=async(req,res)=>{
 
        {
         ...(title!==undefined && {title}),
-        ...(content!==undefined && {content}),
         ...(tags!==undefined && {tags}),
         ...(isPinned!==undefined && {isPinned})
        },
@@ -164,6 +164,7 @@ const deleteNote=async(req,res)=>{
      const note=await Note.findOneAndDelete({
         _id:req.params.id,
      });
+     closeRoom(String(req.note._id));
      if(!note){
         return res.status(404).json({
             message:"Note not Found"

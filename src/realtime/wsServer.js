@@ -4,12 +4,17 @@ const syncProtocol=require("y-protocols/sync");
 const awarenessProtocol=require("y-protocols/awareness");
 const encoding=require("lib0/encoding");
 const decoding=require("lib0/decoding");
-const mongoose=require("mongoose");
+const {loadInto,saveDoc}=require("./persistence");
 
 const MSG_SYNC=0;
 const MSG_AWARENESS=1;
 
+const SAVE_DEBOUNCE_MS=2000;
+const SAVE_MAX_WAIT_MS=10000;
+const OBJECT_ID=/^[0-9a-f]{24}$/i;
+
 const rooms=new Map();
+const loading=new Map();
 
 const send=(ws,message)=>{
     if(ws.readyState!==WebSocket.OPEN) return;
@@ -19,38 +24,94 @@ const send=(ws,message)=>{
     });
 };
 
+const reject=(socket,code,text)=>{
+    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+}
 
-const getRoom=(id)=>{
-    let room=rooms.get(id);
-    if(room) return room;
+const scheduleSave=(room,delay=SAVE_DEBOUNCE_MS)=>{
+    if(room.destroyed) return;
+    room.dirty=true;
 
-    room={
+    const now=Date.now();
+    if(!room.firstDirtyAt){
+        room.firstDirtyAt=now;
+    }
+
+    const wait=Math.max(0,Math.min(delay,room.firstDirtyAt+SAVE_MAX_WAIT_MS-now));
+    clearTimeout(room.timer);
+    room.timer=setTimeout(()=>saveNow(room),wait);
+};
+
+const saveNow=(room)=>{
+    clearTimeout(room.timer);
+    room.timer=null;
+    room.firstDirtyAt=0;
+    room.dirty=false;
+
+    room.saving=room.saving.then(async ()=>{
+        try{
+           await saveDoc(room.id,room.doc);
+        }
+        catch(err){
+            console.error(`[ws] save failed : ${room.id}:`,err.message);
+            scheduleSave(room,5000);
+        }
+    });
+
+    return room.saving;
+};
+
+//make sure all changes are saved to mongoDB immediately before proceeding
+const flush=async(room)=>{
+    if(room.dirty) saveNow(room);
+    await room.saving;
+};
+
+//create a new room and loads the notes if anything is there in mongoDB
+const createRoom=async(id)=>{
+    const doc=new Y.Doc();
+    const {found,seeded}=await loadInto(id,doc);
+  
+    //if note not exists then dont create a room
+    if(!found){
+        doc.destroy();
+        return null;
+    }
+
+    const room={
         id,
-        doc:new Y.Doc(),
-        conns:new Map()
+        doc,
+        conns:new Map(),
+        destroyed:false,
+        dirty:false,
+        timer:null,
+        firstDirtyAt:0,
+        saving:Promise.resolve(),
     };
-
-    room.awareness=new awarenessProtocol.Awareness(room.doc);
+    
+    //awareness tells us who's online ,their cursor movement etc
+    room.awareness=new awarenessProtocol.Awareness(doc);
     room.awareness.setLocalState(null);
 
-    //document changed : changes made to everyone except the original author 
     room.doc.on("update",(update,origin)=>{
-        const enc=encoding.createEncoder();
-        encoding.writeVarUint(enc,MSG_SYNC);
-        syncProtocol.writeUpdate(enc,update);
-        const msg=encoding.toUint8Array(enc);
+        scheduleSave(room);
 
-        room.conns.forEach((_,ws)=>{
-            if(ws!==origin) send(ws,msg);
+        const enc = encoding.createEncoder();
+        encoding.writeVarUint(enc, MSG_SYNC);
+        syncProtocol.writeUpdate(enc, update);
+        const msg = encoding.toUint8Array(enc);
+        room.conns.forEach((_, ws) => {
+        if (ws !== origin) send(ws, msg);
         });
     });
 
-    //presence changes :who is online who is using the cursor updates are provided here
+  //presence changes :who is online who is using the cursor updates are provided here
     room.awareness.on("update",({added,updated,removed},origin)=>{
     if(origin && room.conns.has(origin)){
     const ids=room.conns.get(origin);
-    added.forEach((id)=> ids.add(id));
-    removed.forEach((id)=>ids.delete(id));
+    added.forEach((cid)=> ids.add(cid));
+    removed.forEach((cid)=>ids.delete(cid));
     }
 
     const changed=added.concat(updated,removed);
@@ -60,13 +121,51 @@ const getRoom=(id)=>{
         enc,
         awarenessProtocol.encodeAwarenessUpdate(room.awareness,changed)
     );
+   
+    const msg = encoding.toUint8Array(enc);
+    room.conns.forEach((_, ws) => send(ws, msg));
+  });
 
-    const msg=encoding.toUint8Array(enc);
-    room.conns.forEach((_,ws)=>send(ws,msg));
-    });
+  rooms.set(id, room);
+  if (seeded) await saveNow(room);   //persist the converted text right away
+  return room;
 
-    rooms.set(id,room);
-    return room;
+};
+
+
+const getRoom=(id)=>{
+    let ready=rooms.get(id);
+    if(ready) return Promise.resolve(ready);
+    
+    //check whether the room creation is already pending or not 
+    let pending=loading.get(id);
+    if(!pending){
+        pending=createRoom(id).finally(()=>loading.delete(id));
+        loading.set(id,pending);
+    }
+    return pending;
+};
+
+//completes the remove the room from server memorywhen it is no longer in use
+const destroyRoom=(room)=>{
+      room.destroyed=true;
+      clearTimeout(room.timer);
+      rooms.delete(room.id);
+      room.awareness.destroy();
+      room.doc.destroy();
+};
+
+//loses all WebSocket connections associated with a note and removes its room from the server
+const closeRoom=(id)=>{
+    const room=rooms.get(id);
+    if(!room) return;
+    room.conns.forEach((_,ws)=>ws.close(4004,"note deleted"));
+    destroyRoom(room);
+};
+
+//saves all active rooms' pending changes to MongoDB before the WebSocket server shuts down
+const flushAllRooms=async()=>{
+      await Promise.all([...rooms.values()].map((room)=>flush(room)));
 };
 
 const handleMessage=(room,ws,data)=>{
@@ -96,13 +195,25 @@ const handleMessage=(room,ws,data)=>{
     }
 };
 
-const handleClose=(room,ws)=>{
+const handleClose=async(room,ws)=>{
+    if(room.destroyed) return; 
+
     const ids=room.conns.get(ws);
     room.conns.delete(ws);
     if(ids){
         awarenessProtocol.removeAwarenessStates(room.awareness,Array.from(ids),null);
     }
     console.log(`[ws] leave ${room.id} (${room.conns.size} clients)`);
+    
+    //last person left: save now, then free the memory
+
+    if (room.conns.size === 0) {
+    await flush(room);
+    if (room.conns.size === 0 && !room.destroyed) {
+      destroyRoom(room);
+      console.log(`[ws] room ${room.id} saved and unloaded`);
+    }
+  }
 };
 
 const setupConnection=(ws,room)=>{
@@ -113,7 +224,11 @@ const setupConnection=(ws,room)=>{
     ws.isAlive=true;
     ws.on("pong", () => (ws.isAlive = true));
     ws.on("message", (data) => handleMessage(room, ws, data));
-    ws.on("close", () => handleClose(room, ws));
+    ws.on("close", () => 
+        handleClose(room, ws).catch((e)=>
+        console.error("[ws] close error",e.message)
+        )
+    );
     ws.on("error", (err) => console.error("[ws] error:", err.message));
 
     //start the sync
@@ -135,28 +250,34 @@ const setupConnection=(ws,room)=>{
   }
 };
 
-const attachWebSocketServer=(httpServer)=>{
-    const wss=new WebSocketServer({
-        noServer:true,
-        maxPayload:2*1024*1024
+const attachWebSocketServer = (httpServer) => {
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+
+    httpServer.on("upgrade", async (req, socket, head) => {
+    socket.on("error", (err) => {
+        if (err.code !== "ECONNRESET") console.error("[ws] socket error:", err.message);
     });
 
-    httpServer.on("upgrade", (req, socket, head) => {
-    const { pathname } = new URL(req.url, "http://localhost");
-    const roomId = pathname.slice(1);
+    try{
+      const { pathname } = new URL(req.url, "http://localhost");
+      const roomId = pathname.slice(1);
 
-    if (!mongoose.isValidObjectId(roomId)) {
-      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-      socket.destroy();
-      return;
+      if(!OBJECT_ID.test(roomId)) return reject(socket, 400, "Bad Request");
+
+      //load the room BEFORE upgrading, so no client message can arrive before it's ready
+      const room = await getRoom(roomId);
+      if (!room) return reject(socket, 404, "Not Found"); // note doesn't exist
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        if (room.destroyed) return ws.close(1013, "try again"); // room was unloaded a moment ago
+        setupConnection(ws, room);
+      });
+    } catch (err) {
+      console.error("[ws] upgrade failed:", err.message);
+      reject(socket, 500, "Internal Server Error");
     }
-
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      setupConnection(ws, getRoom(roomId));
-    });
   });
 
- // Remove dead connections (lost Wi-Fi, closed laptop lids)
   const heartbeat = setInterval(() => {
     wss.clients.forEach((ws) => {
       if (!ws.isAlive) return ws.terminate();
@@ -169,4 +290,4 @@ const attachWebSocketServer=(httpServer)=>{
   return wss;
 };
 
-module.exports={attachWebSocketServer};
+module.exports={attachWebSocketServer,flushAllRooms,closeRoom};

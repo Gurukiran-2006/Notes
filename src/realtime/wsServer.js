@@ -5,6 +5,8 @@ const awarenessProtocol=require("y-protocols/awareness");
 const encoding=require("lib0/encoding");
 const decoding=require("lib0/decoding");
 const {loadInto,saveDoc}=require("./persistence");
+const {isOriginAllowed,getUserFromRequest,getRoleForNote}=require("./auth");
+const {getRole}=require("../utils/access");
 
 const MSG_SYNC=0;
 const MSG_AWARENESS=1;
@@ -168,19 +170,62 @@ const flushAllRooms=async()=>{
       await Promise.all([...rooms.values()].map((room)=>flush(room)));
 };
 
+const updateAccess=(noteId,note)=>{
+    const room=rooms.get(noteId);
+    if(!room) return;
+
+    room.conns.forEach((_,ws)=>{
+         const role=getRole(note,ws.userId);
+         if(!role){
+            ws.role=null;
+            ws.close(4003,"access revoked");
+         }
+         else{
+            ws.role=role;
+         }
+    });
+};
+
+//called after a note's sharing changes, to apply it to sockets that are already open
+const handleSync=(room,ws,decoder)=>{
+    const enc=encoding.createEncoder();
+    encoding.writeVarUint(enc,MSG_SYNC);
+
+    const syncType=decoding.readVarUint(decoder);
+
+    if(syncType===syncProtocol.messageYjsSyncStep1){
+        syncProtocol.readSyncStep1(decoder,enc,room.doc);
+    }
+    else if(ws.role==="viewer"){
+        
+        if(!ws.warned){
+            ws.warned=true;
+            console.warn(`[ws] dropping write from viewer ${ws.userId} on ${room.id}`);
+        }
+        return;
+    }
+    else if(syncType===syncProtocol.messageYjsSyncStep2){
+        syncProtocol.readSyncStep2(decoder,room.doc,ws);
+    }
+    else if(syncType===syncProtocol.messageYjsUpdate){
+        syncProtocol.readUpdate(decoder,room.doc,ws);
+    }
+    else{
+        throw new Error("Unknown sync message type "+syncType);
+    }
+
+    if(encoding.length(enc)>1) send(ws,encoding.toUint8Array(enc));
+};
+
+
 const handleMessage=(room,ws,data)=>{
     try{
+        if(!ws.role) return;    
         const decoder=decoding.createDecoder(new Uint8Array(data));
         const type=decoding.readVarUint(decoder);
 
         if(type===MSG_SYNC){
-            const enc=encoding.createEncoder();
-            encoding.writeVarUint(enc,MSG_SYNC);
-            syncProtocol.readSyncMessage(decoder,enc,room.doc,ws);
-
-            if(encoding.length(enc)>1){
-                send(ws,encoding.toUint8Array(enc));
-            }
+            handleSync(room,ws,decoder);
         }
         else if(type===MSG_AWARENESS){
             awarenessProtocol.applyAwarenessUpdate(
@@ -206,7 +251,6 @@ const handleClose=async(room,ws)=>{
     console.log(`[ws] leave ${room.id} (${room.conns.size} clients)`);
     
     //last person left: save now, then free the memory
-
     if (room.conns.size === 0) {
     await flush(room);
     if (room.conns.size === 0 && !room.destroyed) {
@@ -255,14 +299,23 @@ const attachWebSocketServer = (httpServer) => {
 
     httpServer.on("upgrade", async (req, socket, head) => {
     socket.on("error", (err) => {
-        if (err.code !== "ECONNRESET") console.error("[ws] socket error:", err.message);
+           console.error("[ws] socket error:", err.message);
     });
 
     try{
       const { pathname } = new URL(req.url, "http://localhost");
       const roomId = pathname.slice(1);
+       
+       //
+       if (!isOriginAllowed(req)) return reject(socket, 403, "Forbidden");
+
+       const user = getUserFromRequest(req);
+       if (!user) return reject(socket, 401, "Unauthorized");
 
       if(!OBJECT_ID.test(roomId)) return reject(socket, 400, "Bad Request");
+
+      const role = await getRoleForNote(roomId, user.id);     
+      if (!role) return reject(socket, 404, "Not Found");     
 
       //load the room BEFORE upgrading, so no client message can arrive before it's ready
       const room = await getRoom(roomId);
@@ -270,19 +323,31 @@ const attachWebSocketServer = (httpServer) => {
 
       wss.handleUpgrade(req, socket, head, (ws) => {
         if (room.destroyed) return ws.close(1013, "try again"); // room was unloaded a moment ago
+        ws.userId = user.id;      //  who this connection belongs to
+        ws.role = role;           //  what it may do
+        ws.tokenExp = user.exp;   //  when its login expires
         setupConnection(ws, room);
       });
-    } catch (err) {
+    } 
+
+    catch (err) {
       console.error("[ws] upgrade failed:", err.message);
       reject(socket, 500, "Internal Server Error");
     }
   });
 
   const heartbeat = setInterval(() => {
+    const now = Math.floor(Date.now() / 1000);
+
     wss.clients.forEach((ws) => {
-      if (!ws.isAlive) return ws.terminate();
-      ws.isAlive = false;
-      ws.ping();
+    if (ws.tokenExp && ws.tokenExp <= now) {
+        ws.role = null;
+        return ws.close(4001, "token expired");
+    }
+
+    if (!ws.isAlive) return ws.terminate();
+        ws.isAlive = false;
+        ws.ping();
     });
   }, 30000);
   wss.on("close", () => clearInterval(heartbeat));
@@ -290,4 +355,4 @@ const attachWebSocketServer = (httpServer) => {
   return wss;
 };
 
-module.exports={attachWebSocketServer,flushAllRooms,closeRoom};
+module.exports={attachWebSocketServer,flushAllRooms,closeRoom,updateAccess};

@@ -7,7 +7,7 @@ const collaboratorSchema=new mongoose.Schema({
         required:true
     },
     role:{
-        type:mongoose.Schema.Types.ObjectId,
+        type:String,
         enum:["editor","viewer"],
         required:true
     },

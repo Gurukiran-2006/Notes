@@ -1,48 +1,22 @@
 const assert = require("assert");
-const crypto = require("crypto");
-const WebSocket = require("ws");
-const Y = require("yjs");
-const { WebsocketProvider } = require("y-websocket");
-
-const PORT = process.env.PORT || 5000;
-const URL = `ws://localhost:${PORT}`;
-const roomId = crypto.randomBytes(12).toString("hex"); // a valid 24-char ObjectId-shaped id
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-const waitFor = async (condition, ms = 3000) => {
-  const start = Date.now();
-  while (Date.now() - start < ms) {
-    if (condition()) return true;
-    await sleep(50);
-  }
-  return false;
-};
-
-const createClient = async (name) => {
-  const doc = new Y.Doc();
-  const provider = new WebsocketProvider(URL, roomId, doc, {
-    WebSocketPolyfill: WebSocket, // Node has no built-in WebSocket client
-    disableBc: true,              // stop clients in this process from syncing with each other directly
-  });
-  const synced = await waitFor(() => provider.synced);
-  assert.ok(synced, `${name} failed to sync with the server`);
-  return { name, doc, provider, text: doc.getText("content") };
-};
-
-const checkBadRoomIsRejected = () =>
-  new Promise((resolve) => {
-    const ws = new WebSocket(`${URL}/abc`);
-    ws.on("unexpected-response", (req, res) => resolve(res.statusCode));
-    ws.on("error", () => resolve("error"));
-    ws.on("open", () => resolve("opened"));
-  });
+const {
+  login,
+  createNote,
+  deleteNote,
+  createClient,
+  rawUpgradeStatus,
+  waitFor,
+  sleep,
+} = require("./helpers");
 
 (async () => {
+  // A real, logged-in user and a real note (rooms now require both)
+  await login();
+  const roomId = await createNote("sync test");
   console.log("room:", roomId);
 
-  const a = await createClient("A");
-  const b = await createClient("B");
+  const a = await createClient(roomId, "A");
+  const b = await createClient(roomId, "B");
   console.log("PASS 1: two clients connected and synced");
 
   a.text.insert(0, "hello");
@@ -65,7 +39,7 @@ const checkBadRoomIsRejected = () =>
   console.log("PASS 4: concurrent edits merged identically ->", a.text.toString());
 
   // A client joining later gets the existing content
-  const c = await createClient("C");
+  const c = await createClient(roomId, "C");
   assert.ok(
     await waitFor(() => c.text.toString() === "A:hello world!"),
     "late joiner did not catch up"
@@ -87,11 +61,16 @@ const checkBadRoomIsRejected = () =>
   );
   console.log("PASS 6: same-position edits converged ->", a.text.toString());
 
-  const result = await checkBadRoomIsRejected();
+  // An invalid room id is rejected (400), as a logged-in user
+  const result = await rawUpgradeStatus("abc");
   assert.strictEqual(result, 400, `invalid room should return 400, got ${result}`);
   console.log("PASS 7: invalid room id rejected with 400");
 
-  [a, b, c].forEach((x) => x.provider.destroy());
+  // Cleanup: disconnect everyone, let the final save finish, then delete the test note
+  [a, b, c].forEach((x) => x.destroy());
+  await sleep(500);
+  await deleteNote(roomId);
+
   console.log("\nAll checks passed.");
   process.exit(0);
 })().catch((err) => {

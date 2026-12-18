@@ -1,7 +1,8 @@
 const Note=require("../models/notes");
 const mongoose=require("mongoose");
 const User = require("../models/user");
-const {closeRoom}=require("../realtime/wsServer");
+const {closeRoom,updateAccess}=require("../realtime/wsServer");
+
 
 const createNotes=async(req,res)=>{
     try{
@@ -187,18 +188,18 @@ const shareNote=async (req,res)=>{
     try{
     const {email,role}=req.body;
 
-    const target=await User.findOne({email:email.toLowercase()});
+    const target=await User.findOne({email:email.toLowerCase()});
 
     if(!target){
         return res.status(404).json({message:"User not exists"});
     }
    
-    if(string(target._id)===string(req.note.owner)){
+    if(String(target._id)===String(req.note.owner)){
         return res.status(400).json({message:"owner already has full access"});
     }
 
     const existing=req.note.collaborators.find(
-        (c)=>string(c.user)===string(target._id)
+        (c)=>String(c.user)===String(target._id)
     );
 
     if(existing){
@@ -209,6 +210,7 @@ const shareNote=async (req,res)=>{
     }
 
     await req.note.save();
+    updateAccess(String(req.note._id), req.note);  
     res.json({message:"Note Shared",collaborators:req.note.collaborators});
 }
     catch(err){
@@ -222,10 +224,11 @@ const shareNote=async (req,res)=>{
 const unshareNote=async(req,res)=>{
     try{
       req.note.collaborators=req.note.collaborators.filter(
-        (c)=>string(c.user)!==req.params.userId
+        (c)=>String(c.user)!==req.params.userId
       );
 
       await req.note.save();
+      updateAccess(String(req.note._id), req.note);
       res.json({message:"Access removed",collaborators:req.note.collaborators});
     }
     catch(err){

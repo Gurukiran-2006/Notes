@@ -4,7 +4,7 @@
 
     const {auth}=require("../middlewares/authMiddleware");
 
-    const {createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote}=require("../controllers/noteController");
+    const {createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote,getNotePresence}=require("../controllers/noteController");
 
 
     const validate=require("../middlewares/validate");
@@ -20,5 +20,7 @@
     router.delete("/:id",loadNote("owner"),deleteNote);
     router.post("/:id/share",loadNote("owner"),validate(shareNoteSchema),shareNote);
     router.delete("/:id/share/:userId",loadNote("owner"),unshareNote);
+
+    router.get("/:id/presence", loadNote("viewer"), getNotePresence);
 
     module.exports=router;

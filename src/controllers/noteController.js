@@ -1,8 +1,11 @@
 const Note=require("../models/notes");
 const mongoose=require("mongoose");
 const User = require("../models/user");
-const {closeRoom,updateAccess}=require("../realtime/wsServer");
+const {closeRoom,updateAccess,getPresence}=require("../realtime/wsServer");
 
+const getNotePresence = (req, res) => {
+  res.json({ online: getPresence(String(req.note._id)) });
+};
 
 const createNotes=async(req,res)=>{
     try{
@@ -123,7 +126,7 @@ const updateNotes=async(req,res)=>{
        }
        const note=await Note.findOneAndUpdate(
         {
-        _id:req.params.id,
+        _id:req.note.id,
        },
 
        {
@@ -163,14 +166,15 @@ const deleteNote=async(req,res)=>{
     }
 
      const note=await Note.findOneAndDelete({
-        _id:req.params.id,
+        _id:req.note.id,
      });
-     closeRoom(String(req.note._id));
+     
      if(!note){
         return res.status(404).json({
             message:"Note not Found"
         });
      }
+     closeRoom(String(req.note._id));
      res.json({
         message:"Note deleted successfully"
      });
@@ -239,4 +243,4 @@ const unshareNote=async(req,res)=>{
     }
 };
 
-module.exports={createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote};
+module.exports={createNotes,getNotes,getNotesById,updateNotes,deleteNote,shareNote,unshareNote,getNotePresence};

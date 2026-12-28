@@ -1,6 +1,8 @@
 const Note=require("../models/notes");
 const {getRole}=require("../utils/access");
 const {verifyToken}=require("../utils/token");
+const User = require("../models/user");
+const { cleanName } = require("./presence");
 
 // Turns "a=1; token=xyz" into { a: "1", token: "xyz" }
 const parseCookies = (header) => {
@@ -59,4 +61,11 @@ const getRoleForNote=async(noteId,userId)=>{
     return getRole({...note,collaborators:note.collaborators || []},userId);
 };
 
-module.exports={isOriginAllowed,getUserFromRequest,getRoleForNote};
+// The display info the server will stamp onto this user's presence
+const getProfile = async (userId) => {
+  const user = await User.findById(userId).select("name email").lean();
+  if (!user) return null; // account no longer exists
+  return { name: cleanName(user.name || (user.email || "").split("@")[0]) };
+};
+
+module.exports={isOriginAllowed,getUserFromRequest,getRoleForNote,getProfile};

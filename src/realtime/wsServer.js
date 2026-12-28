@@ -5,8 +5,9 @@ const awarenessProtocol=require("y-protocols/awareness");
 const encoding=require("lib0/encoding");
 const decoding=require("lib0/decoding");
 const {loadInto,saveDoc}=require("./persistence");
-const {isOriginAllowed,getUserFromRequest,getRoleForNote}=require("./auth");
+const {isOriginAllowed,getUserFromRequest,getRoleForNote,getProfile}=require("./auth");
 const {getRole}=require("../utils/access");
+const { sanitizeAwareness, colorFor } = require("./presence");
 
 const MSG_SYNC=0;
 const MSG_AWARENESS=1;
@@ -14,6 +15,7 @@ const MSG_AWARENESS=1;
 const SAVE_DEBOUNCE_MS=2000;
 const SAVE_MAX_WAIT_MS=10000;
 const OBJECT_ID=/^[0-9a-f]{24}$/i;
+const MAX_CONNS_PER_USER_PER_ROOM = 5; // browser tabs per user per note
 
 const rooms=new Map();
 const loading=new Map();
@@ -161,7 +163,10 @@ const destroyRoom=(room)=>{
 const closeRoom=(id)=>{
     const room=rooms.get(id);
     if(!room) return;
-    room.conns.forEach((_,ws)=>ws.close(4004,"note deleted"));
+    room.conns.forEach((_,ws)=>{
+        ws.role = null; 
+        ws.close(4004,"note deleted")
+});
     destroyRoom(room);
 };
 
@@ -228,11 +233,12 @@ const handleMessage=(room,ws,data)=>{
             handleSync(room,ws,decoder);
         }
         else if(type===MSG_AWARENESS){
-            awarenessProtocol.applyAwarenessUpdate(
-                room.awareness,
-                decoding.readVarUint8Array(decoder),
-                ws
-            );
+            // presence is allowed for every role, but it is cleaned first
+            const cleaned = sanitizeAwareness(room,ws,decoding.readVarUint8Array(decoder));
+            if (cleaned) 
+                {
+                    awarenessProtocol.applyAwarenessUpdate(room.awareness,cleaned,ws);
+                }
         }
     }
     catch(err){
@@ -297,44 +303,51 @@ const setupConnection=(ws,room)=>{
 const attachWebSocketServer = (httpServer) => {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
-    httpServer.on("upgrade", async (req, socket, head) => {
-    socket.on("error", (err) => {
-           console.error("[ws] socket error:", err.message);
+        httpServer.on("upgrade", async (req, socket, head) => {
+        socket.on("error", (err) => console.error("[ws] socket error:", err.message));
+
+        try {
+        const { pathname } = new URL(req.url, "http://localhost");
+        const roomId = pathname.slice(1);
+
+        if (!isOriginAllowed(req)) return reject(socket, 403, "Forbidden");
+
+        const user = getUserFromRequest(req);
+        if (!user) return reject(socket, 401, "Unauthorized");
+
+        if (!OBJECT_ID.test(roomId)) return reject(socket, 400, "Bad Request");
+
+        const role = await getRoleForNote(roomId, user.id);
+        if (!role) return reject(socket, 404, "Not Found");
+
+        const profile = await getProfile(user.id); // NEW (Phase 4)
+        if (!profile) return reject(socket, 401, "Unauthorized");
+
+        const room = await getRoom(roomId);
+        if (!room) return reject(socket, 404, "Not Found");
+
+        // NEW (Phase 4): cap the number of tabs one user can hold open on one note
+        let open = 0;
+        room.conns.forEach((_, c) => {
+            if (c.userId === user.id) open++;
+        });
+        if (open >= MAX_CONNS_PER_USER_PER_ROOM) return reject(socket, 429, "Too Many Requests");
+
+        wss.handleUpgrade(req, socket, head, (ws) => {
+            if (room.destroyed) return ws.close(1013, "try again");
+            ws.userId = user.id;
+            ws.role = role;
+            ws.tokenExp = user.exp;
+            ws.userName = profile.name;       // NEW (Phase 4)
+            ws.color = colorFor(user.id);     // NEW (Phase 4)
+            setupConnection(ws, room);
+        });
+        }
+         catch (err) {
+        console.error("[ws] upgrade failed:", err.message);
+        reject(socket, 500, "Internal Server Error");
+        }
     });
-
-    try{
-      const { pathname } = new URL(req.url, "http://localhost");
-      const roomId = pathname.slice(1);
-       
-       //
-       if (!isOriginAllowed(req)) return reject(socket, 403, "Forbidden");
-
-       const user = getUserFromRequest(req);
-       if (!user) return reject(socket, 401, "Unauthorized");
-
-      if(!OBJECT_ID.test(roomId)) return reject(socket, 400, "Bad Request");
-
-      const role = await getRoleForNote(roomId, user.id);     
-      if (!role) return reject(socket, 404, "Not Found");     
-
-      //load the room BEFORE upgrading, so no client message can arrive before it's ready
-      const room = await getRoom(roomId);
-      if (!room) return reject(socket, 404, "Not Found"); // note doesn't exist
-
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        if (room.destroyed) return ws.close(1013, "try again"); // room was unloaded a moment ago
-        ws.userId = user.id;      //  who this connection belongs to
-        ws.role = role;           //  what it may do
-        ws.tokenExp = user.exp;   //  when its login expires
-        setupConnection(ws, room);
-      });
-    } 
-
-    catch (err) {
-      console.error("[ws] upgrade failed:", err.message);
-      reject(socket, 500, "Internal Server Error");
-    }
-  });
 
   const heartbeat = setInterval(() => {
     const now = Math.floor(Date.now() / 1000);
@@ -355,4 +368,24 @@ const attachWebSocketServer = (httpServer) => {
   return wss;
 };
 
-module.exports={attachWebSocketServer,flushAllRooms,closeRoom,updateAccess};
+// Who is online in a note: one entry per USER, even if they have several tabs open
+const getPresence = (noteId) => {
+  const room = rooms.get(noteId);
+  if (!room) return [];
+
+  const byUser = new Map();
+  room.conns.forEach((_, ws) => {
+    const entry = byUser.get(ws.userId) || {
+      id: ws.userId,
+      name: ws.userName,
+      color: ws.color,
+      role: ws.role,
+      connections: 0,
+    };
+    entry.connections += 1;
+    byUser.set(ws.userId, entry);
+  });
+  return [...byUser.values()];
+};
+
+module.exports={attachWebSocketServer,flushAllRooms,closeRoom,updateAccess,getPresence};

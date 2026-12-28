@@ -4,13 +4,20 @@ const syncProtocol=require("y-protocols/sync");
 const awarenessProtocol=require("y-protocols/awareness");
 const encoding=require("lib0/encoding");
 const decoding=require("lib0/decoding");
-const {loadInto,saveDoc}=require("./persistence");
 const {isOriginAllowed,getUserFromRequest,getRoleForNote,getProfile}=require("./auth");
 const {getRole}=require("../utils/access");
-const { sanitizeAwareness, colorFor } = require("./presence");
+const {sanitizeAwareness,colorFor} = require("./presence");
+const authProtocol = require("y-protocols/auth");
+const { loadInto, saveDoc, MAX_DOC_BYTES } = require("./persistence");
 
 const MSG_SYNC=0;
 const MSG_AWARENESS=1;
+
+const MSG_AUTH = 2; // the standard Yjs message type for "permission denied"
+const HEARTBEAT_MS = Number(process.env.WS_HEARTBEAT_MS || 15000);
+
+// A message never needs to be bigger than a whole document, and a document is capped at MAX_DOC_BYTES
+const MAX_MESSAGE_BYTES = MAX_DOC_BYTES + 64 * 1024;
 
 const SAVE_DEBOUNCE_MS=2000;
 const SAVE_MAX_WAIT_MS=10000;
@@ -58,6 +65,11 @@ const saveNow=(room)=>{
            await saveDoc(room.id,room.doc);
         }
         catch(err){
+            if(err.code==="DOC_TOO_LARGE"){
+                room.locked=true;   // stop accepting writes, and don't retry
+                console.error(`[ws] ${room.id}: ${err.message}. The room is now read-only.`);
+                return;
+            }
             console.error(`[ws] save failed : ${room.id}:`,err.message);
             scheduleSave(room,5000);
         }
@@ -90,6 +102,7 @@ const createRoom=async(id)=>{
         destroyed:false,
         dirty:false,
         timer:null,
+        locked: false,   // true when the document hit the size cap
         firstDirtyAt:0,
         saving:Promise.resolve(),
     };
@@ -191,6 +204,22 @@ const updateAccess=(noteId,note)=>{
     });
 };
 
+// Tell a client its write was rejected (at most once per second per connection)
+const deny = (ws, reason) => {
+  const now = Date.now();
+  if (ws.lastDenied && now - ws.lastDenied < 1000) return;
+  ws.lastDenied = now;
+
+  const enc = encoding.createEncoder();
+  encoding.writeVarUint(enc, MSG_AUTH);
+  authProtocol.writePermissionDenied(enc, reason);
+  send(ws, encoding.toUint8Array(enc));
+};
+
+// A Yjs update with no changes is exactly two zero bytes
+const isEmptyUpdate = (u) => u.length === 2 && u[0] === 0 && u[1] === 0;
+
+
 //called after a note's sharing changes, to apply it to sockets that are already open
 const handleSync=(room,ws,decoder)=>{
     const enc=encoding.createEncoder();
@@ -199,29 +228,35 @@ const handleSync=(room,ws,decoder)=>{
     const syncType=decoding.readVarUint(decoder);
 
     if(syncType===syncProtocol.messageYjsSyncStep1){
-        syncProtocol.readSyncStep1(decoder,enc,room.doc);
+        syncProtocol.readSyncStep1(decoder,enc,room.doc);   // "tell me what I'm missing": a read, so every role may do it
     }
-    else if(ws.role==="viewer"){
-        
-        if(!ws.warned){
-            ws.warned=true;
-            console.warn(`[ws] dropping write from viewer ${ws.userId} on ${room.id}`);
+    else if(
+        syncType===syncProtocol.messageYjsSyncStep2 ||
+        syncType===syncProtocol.messageYjsUpdate
+    ){
+        // Both of these WRITE to the document
+        const update=decoding.readVarUint8Array(decoder);
+        if(isEmptyUpdate(update)) return;   // nothing to write, so nothing to refuse
+
+        if(ws.role==="viewer"){
+            if(!ws.warned){
+                ws.warned=true;
+                console.warn(`[ws] dropping write from viewer ${ws.userId} on ${room.id}`);
+            }
+            deny(ws,"read-only");
+            return;
         }
-        return;
-    }
-    else if(syncType===syncProtocol.messageYjsSyncStep2){
-        syncProtocol.readSyncStep2(decoder,room.doc,ws);
-    }
-    else if(syncType===syncProtocol.messageYjsUpdate){
-        syncProtocol.readUpdate(decoder,room.doc,ws);
+        if(room.locked){
+            deny(ws,"document too large");
+            return;
+        }
+        Y.applyUpdate(room.doc,update,ws);   // ws becomes the update's origin
     }
     else{
         throw new Error("Unknown sync message type "+syncType);
     }
-
     if(encoding.length(enc)>1) send(ws,encoding.toUint8Array(enc));
 };
-
 
 const handleMessage=(room,ws,data)=>{
     try{
@@ -301,7 +336,7 @@ const setupConnection=(ws,room)=>{
 };
 
 const attachWebSocketServer = (httpServer) => {
-    const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
         httpServer.on("upgrade", async (req, socket, head) => {
         socket.on("error", (err) => console.error("[ws] socket error:", err.message));
@@ -326,11 +361,18 @@ const attachWebSocketServer = (httpServer) => {
         const room = await getRoom(roomId);
         if (!room) return reject(socket, 404, "Not Found");
 
-        // NEW (Phase 4): cap the number of tabs one user can hold open on one note
-        let open = 0;
-        room.conns.forEach((_, c) => {
-            if (c.userId === user.id) open++;
-        });
+        // Count this user's open tabs on this note
+        const mine = [...room.conns.keys()].filter((c) => c.userId === user.id);
+        let open = mine.length;
+        if (open >= MAX_CONNS_PER_USER_PER_ROOM) {
+            // Sockets that missed a heartbeat are dead (lost Wi-Fi, closed laptop): free their slots
+            mine.forEach((c) => {
+                if (c.isAlive === false) {
+                    c.terminate();
+                    open--;
+                }
+            });
+        }
         if (open >= MAX_CONNS_PER_USER_PER_ROOM) return reject(socket, 429, "Too Many Requests");
 
         wss.handleUpgrade(req, socket, head, (ws) => {
@@ -362,7 +404,7 @@ const attachWebSocketServer = (httpServer) => {
         ws.isAlive = false;
         ws.ping();
     });
-  }, 30000);
+  }, HEARTBEAT_MS);
   wss.on("close", () => clearInterval(heartbeat));
 
   return wss;

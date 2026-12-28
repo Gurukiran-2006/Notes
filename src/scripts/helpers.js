@@ -3,6 +3,7 @@ const assert = require("assert");
 const WebSocket = require("ws");
 const Y = require("yjs");
 const { WebsocketProvider } = require("y-websocket");
+const decoding = require("lib0/decoding");
 
 const PORT = process.env.PORT || 5000;
 const HTTP = `http://127.0.0.1:${PORT}`;
@@ -121,7 +122,57 @@ const rawUpgradeStatus = (roomId, opts = {}) =>
     ws.on("error", () => {});
   });
 
+  const toBytes = (data) =>
+  data instanceof ArrayBuffer
+    ? new Uint8Array(data)
+    : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+
+// Simulates losing the network: the client stops syncing but keeps its local document
+const goOffline = async (client) => {
+  client.provider.disconnect();
+  assert.ok(
+    await waitFor(() => client.provider.ws === null && !client.provider.wsconnected, 3000),
+    `${client.name} did not go offline`
+  );
+};
+
+// Starts reconnecting, and records every "permission denied" reason the server sends
+const reconnect = (client) => {
+  const reasons = [];
+  client.provider.connect();
+  const ws = client.provider.ws;
+  if (ws) {
+    ws.on("message", (data) => {
+      try {
+        const dec = decoding.createDecoder(toBytes(data));
+        if (decoding.readVarUint(dec) !== 2) return; // 2 = auth message
+        if (decoding.readVarUint(dec) !== 0) return; // 0 = permission denied
+        reasons.push(decoding.readVarString(dec));
+      } catch (err) {
+        // not an auth message
+      }
+    });
+  }
+  return reasons;
+};
+
+const goOnline = async (client) => {
+  const reasons = reconnect(client);
+  assert.ok(await waitFor(() => client.provider.synced, 8000), `${client.name} failed to resync`);
+  return reasons;
+};
+
+// A bare WebSocket (no Yjs), resolved once it's open
+const openRaw = (roomId, cookie) =>
+  new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${WS}/${roomId}`, { headers: { Cookie: cookie } });
+    ws.on("open", () => resolve(ws));
+    ws.on("unexpected-response", (req, res) => reject(new Error("handshake status " + res.statusCode)));
+    ws.on("error", reject);
+  });
+
 module.exports = {
   sleep, waitFor, login, loginAs, api, apiAs,
   createNote, getNote, deleteNote, createClient, rawUpgradeStatus,
+  goOffline, goOnline, reconnect, openRaw,
 };

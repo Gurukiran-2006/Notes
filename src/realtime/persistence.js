@@ -35,10 +35,19 @@ const loadInto=async(noteId,doc)=>{
     return {found:true,seeded:false};
 };
 
-const saveDoc=async(noteId,doc)=>{
-    const state=Buffer.from(Y.encodeStateAsUpdate(doc));
-    const content=doc.getText(TEXT_KEY).toString();
-    await Note.updateOne({_id:noteId},{$set:{ydocState:state,content}});
+const MAX_DOC_BYTES = Number(process.env.MAX_DOC_MB || 6)*1024*1024
+
+const saveDoc = async (noteId, doc) => {
+  const state = Buffer.from(Y.encodeStateAsUpdate(doc));
+
+  if (state.length > MAX_DOC_BYTES) {
+    const err = new Error(`document is ${state.length} bytes, over the ${MAX_DOC_BYTES} byte limit`);
+    err.code = "DOC_TOO_LARGE";
+    throw err;
+  }
+
+  const content = doc.getText(TEXT_KEY).toString();
+  await Note.updateOne({ _id: noteId }, { $set: { ydocState: state, content } });
 };
 
-module.exports={loadInto,saveDoc};
+module.exports = {loadInto,saveDoc,MAX_DOC_BYTES};

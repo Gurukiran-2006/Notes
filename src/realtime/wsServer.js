@@ -6,14 +6,33 @@ const encoding=require("lib0/encoding");
 const decoding=require("lib0/decoding");
 const {isOriginAllowed,getUserFromRequest,getRoleForNote,getProfile}=require("./auth");
 const {getRole}=require("../utils/access");
-const {sanitizeAwareness,colorFor} = require("./presence");
-const authProtocol = require("y-protocols/auth");
-const { loadInto, saveDoc, MAX_DOC_BYTES } = require("./persistence");
+const {sanitizeAwareness,colorFor}=require("./presence");
+const authProtocol=require("y-protocols/auth");
+const {loadInto,saveDoc,MAX_DOC_BYTES}=require("./persistence");
+const Note=require("../models/notes");
+const bus=require("./redisBus");
+
 
 const MSG_SYNC=0;
 const MSG_AWARENESS=1;
 
 const MSG_AUTH = 2; // the standard Yjs message type for "permission denied"
+
+// Message types sent between servers through Redis
+const T_UPDATE = 0;    // a document update
+const T_SYNC = 1;      // "here's what I have, send me what I'm missing"
+const T_AWARENESS = 2; // presence changes
+const T_ACCESS = 3;    // sharing changed
+const T_CLOSED = 4;    // the note was deleted
+
+// Where a document change came from, so a server never re-publishes or re-saves it
+const REDIS_ORIGIN = Symbol("redis");
+const DB_ORIGIN = Symbol("db");
+const EMPTY = new Uint8Array(0);
+const RESYNC_MS = Number(process.env.RESYNC_MS || 30000);
+
+bus.init();
+
 const HEARTBEAT_MS = Number(process.env.WS_HEARTBEAT_MS || 15000);
 
 // A message never needs to be bigger than a whole document, and a document is capped at MAX_DOC_BYTES
@@ -40,6 +59,7 @@ const reject=(socket,code,text)=>{
     socket.destroy();
 }
 
+// Saves shortly after the last change, but never waits longer than SAVE_MAX_WAIT_MS while people keep typing
 const scheduleSave=(room,delay=SAVE_DEBOUNCE_MS)=>{
     if(room.destroyed) return;
     room.dirty=true;
@@ -54,6 +74,7 @@ const scheduleSave=(room,delay=SAVE_DEBOUNCE_MS)=>{
     room.timer=setTimeout(()=>saveNow(room),wait);
 };
 
+// Writes the room to MongoDB. Saves are chained so two never overlap
 const saveNow=(room)=>{
     clearTimeout(room.timer);
     room.timer=null;
@@ -62,12 +83,12 @@ const saveNow=(room)=>{
 
     room.saving=room.saving.then(async ()=>{
         try{
-           await saveDoc(room.id,room.doc);
+           await saveDoc(room.id,room.doc,bus.enabled ? {mergeOrigin:DB_ORIGIN}:{});
         }
         catch(err){
             if(err.code==="DOC_TOO_LARGE"){
-                room.locked=true;   // stop accepting writes, and don't retry
-                console.error(`[ws] ${room.id}: ${err.message}. The room is now read-only.`);
+                room.locked=true;   
+                console.error(`[ws] ${room.id}: ${err.message}. The room is now read-only`);
                 return;
             }
             console.error(`[ws] save failed : ${room.id}:`,err.message);
@@ -78,18 +99,17 @@ const saveNow=(room)=>{
     return room.saving;
 };
 
-//make sure all changes are saved to mongoDB immediately before proceeding
+// Saves anything unsaved and waits for saves in progress to finish
 const flush=async(room)=>{
     if(room.dirty) saveNow(room);
     await room.saving;
 };
 
-//create a new room and loads the notes if anything is there in mongoDB
+// Loads a note into a live room and joins its Redis channel. Returns null if the note doesn't exist
 const createRoom=async(id)=>{
     const doc=new Y.Doc();
     const {found,seeded}=await loadInto(id,doc);
   
-    //if note not exists then dont create a room
     if(!found){
         doc.destroy();
         return null;
@@ -102,28 +122,29 @@ const createRoom=async(id)=>{
         destroyed:false,
         dirty:false,
         timer:null,
-        locked: false,   // true when the document hit the size cap
+        locked: false,   
         firstDirtyAt:0,
         saving:Promise.resolve(),
     };
     
-    //awareness tells us who's online ,their cursor movement etc
+    //awareness tells us who's online ,their cursor movement
     room.awareness=new awarenessProtocol.Awareness(doc);
     room.awareness.setLocalState(null);
 
     room.doc.on("update",(update,origin)=>{
-        scheduleSave(room);
+        if(origin!==DB_ORIGIN) scheduleSave(room);
 
         const enc = encoding.createEncoder();
         encoding.writeVarUint(enc, MSG_SYNC);
         syncProtocol.writeUpdate(enc, update);
         const msg = encoding.toUint8Array(enc);
-        room.conns.forEach((_, ws) => {
-        if (ws !== origin) send(ws, msg);
-        });
+        room.conns.forEach((_,ws)=> {if(ws!==origin) send(ws,msg)
     });
 
-  //presence changes :who is online who is using the cursor updates are provided here
+        if (origin!==REDIS_ORIGIN && origin!==DB_ORIGIN) bus.publish(room.id,T_UPDATE,update);
+    });
+
+  //presence changes:who is online who is using the cursor updates are provided here
     room.awareness.on("update",({added,updated,removed},origin)=>{
     if(origin && room.conns.has(origin)){
     const ids=room.conns.get(origin);
@@ -139,17 +160,24 @@ const createRoom=async(id)=>{
         awarenessProtocol.encodeAwarenessUpdate(room.awareness,changed)
     );
    
-    const msg = encoding.toUint8Array(enc);
-    room.conns.forEach((_, ws) => send(ws, msg));
+    const msg=encoding.toUint8Array(enc);
+    room.conns.forEach((_,ws)=>send(ws,msg));
+
+     if(origin!==REDIS_ORIGIN && origin!=="timeout") publishAwareness(room,changed);
   });
 
-  rooms.set(id, room);
-  if (seeded) await saveNow(room);   //persist the converted text right away
+  rooms.set(id,room);
+  if(bus.enabled){
+  bus
+    .subscribe(id,(type,payload)=>handleBusMessage(room,type,payload))
+    .then(()=>publishSync(room,1))
+    .catch((e)=>console.error("[ws] redis subscribe failed:",e.message));
+}
+  if(seeded) await saveNow(room);   
   return room;
-
 };
 
-
+// Returns the live room for a note. Simultaneous callers share one load
 const getRoom=(id)=>{
     let ready=rooms.get(id);
     if(ready) return Promise.resolve(ready);
@@ -163,64 +191,127 @@ const getRoom=(id)=>{
     return pending;
 };
 
-//completes the remove the room from server memorywhen it is no longer in use
+// Frees a room's memory and leaves its Redis channel. Save first
 const destroyRoom=(room)=>{
       room.destroyed=true;
       clearTimeout(room.timer);
+      bus.unsubscribe(room.id);
       rooms.delete(room.id);
       room.awareness.destroy();
       room.doc.destroy();
 };
 
-//loses all WebSocket connections associated with a note and removes its room from the server
-const closeRoom=(id)=>{
-    const room=rooms.get(id);
-    if(!room) return;
-    room.conns.forEach((_,ws)=>{
-        ws.role = null; 
-        ws.close(4004,"note deleted")
-});
-    destroyRoom(room);
+// Disconnects every socket on this server and drops the room (the note was deleted)
+const closeLocal =(room)=>{
+  room.conns.forEach((_, ws)=>{
+    ws.role=null;
+    ws.close(4004, "note deleted");
+  });
+  destroyRoom(room);
 };
 
-//saves all active rooms' pending changes to MongoDB before the WebSocket server shuts down
+// Applies a note's current sharing to sockets that are already open
+const applyAccess =(room,note)=>{
+  room.conns.forEach((_, ws)=>{
+    const role =getRole(note,ws.userId);
+    if(!role){
+      ws.role=null;
+      ws.close(4003,"access revoked");
+    } else {
+      ws.role=role;
+    }
+  });
+};
+
+// Another server changed sharing: reload it from MongoDB and apply it here
+const refreshAccess=async (room) => {
+  const note = await Note.findById(room.id).select("owner collaborators").lean();
+  if(room.destroyed) return;
+  if(!note) return closeLocal(room);
+  applyAccess(room,{...note,collaborators:note.collaborators || []});
+};
+
+// Tells other servers what we have. wantReply=1 asks them to send theirs back
+const publishSync=(room,wantReply)=>{
+  const enc=encoding.createEncoder();
+  encoding.writeVarUint(enc,wantReply);
+  encoding.writeVarUint8Array(enc,Y.encodeStateVector(room.doc));
+  bus.publish(room.id,T_SYNC,encoding.toUint8Array(enc));
+};
+
+// Shares presence states with other servers
+const publishAwareness=(room,ids)=>{
+  if(!ids.length) return;
+  bus.publish(room.id,T_AWARENESS,awarenessProtocol.encodeAwarenessUpdate(room.awareness,ids));
+};
+
+// Handles messages that arrive from other servers
+const handleBusMessage=(room,type,payload)=>{
+  if(room.destroyed) return;
+  try{
+    switch(type){
+      case T_UPDATE:
+        Y.applyUpdate(room.doc,payload,REDIS_ORIGIN);
+        break;
+      case T_AWARENESS:
+        awarenessProtocol.applyAwarenessUpdate(room.awareness,payload,REDIS_ORIGIN);
+        break;
+      case T_SYNC:{
+        const dec = decoding.createDecoder(payload);
+        const wantReply = decoding.readVarUint(dec);
+        const theirVector = decoding.readVarUint8Array(dec);
+        const diff = Y.encodeStateAsUpdate(room.doc, theirVector);
+        if(!isEmptyUpdate(diff)) bus.publish(room.id, T_UPDATE, diff);
+        publishAwareness(room, Array.from(room.awareness.getStates().keys()));
+        if(wantReply) publishSync(room, 0);
+        break;
+      }
+      case T_ACCESS:
+        refreshAccess(room).catch((e)=>console.error("[ws] access refresh failed:",e.message));
+        break;
+      case T_CLOSED:
+        closeLocal(room);
+        break;
+    }
+  } catch (err) {
+    console.error("[ws] bad bus message:",err.message);
+  }
+};
+
+// Called when a note is deleted: disconnects its sockets on every server
+const closeRoom=(id)=>{
+  bus.publish(id,T_CLOSED,EMPTY);
+  const room=rooms.get(id);
+  if(room) closeLocal(room);
+};
+
+// Saves every open room (used on shutdown)
 const flushAllRooms=async()=>{
       await Promise.all([...rooms.values()].map((room)=>flush(room)));
 };
 
+// Called after sharing changes: applies it to sockets on every server
 const updateAccess=(noteId,note)=>{
-    const room=rooms.get(noteId);
-    if(!room) return;
-
-    room.conns.forEach((_,ws)=>{
-         const role=getRole(note,ws.userId);
-         if(!role){
-            ws.role=null;
-            ws.close(4003,"access revoked");
-         }
-         else{
-            ws.role=role;
-         }
-    });
+  bus.publish(noteId,T_ACCESS,EMPTY);
+  const room = rooms.get(noteId);
+  if(room) applyAccess(room,note);
 };
 
 // Tell a client its write was rejected (at most once per second per connection)
-const deny = (ws, reason) => {
-  const now = Date.now();
-  if (ws.lastDenied && now - ws.lastDenied < 1000) return;
-  ws.lastDenied = now;
+const deny=(ws,reason) => {
+  const now=Date.now();
+  if(ws.lastDenied && now - ws.lastDenied<1000) return;
+  ws.lastDenied=now;
 
   const enc = encoding.createEncoder();
-  encoding.writeVarUint(enc, MSG_AUTH);
-  authProtocol.writePermissionDenied(enc, reason);
+  encoding.writeVarUint(enc,MSG_AUTH);
+  authProtocol.writePermissionDenied(enc,reason);
   send(ws, encoding.toUint8Array(enc));
 };
 
-// A Yjs update with no changes is exactly two zero bytes
 const isEmptyUpdate = (u) => u.length === 2 && u[0] === 0 && u[1] === 0;
 
-
-//called after a note's sharing changes, to apply it to sockets that are already open
+// Handles Yjs sync messages. Anyone may read; only editors and owners may write
 const handleSync=(room,ws,decoder)=>{
     const enc=encoding.createEncoder();
     encoding.writeVarUint(enc,MSG_SYNC);
@@ -228,15 +319,15 @@ const handleSync=(room,ws,decoder)=>{
     const syncType=decoding.readVarUint(decoder);
 
     if(syncType===syncProtocol.messageYjsSyncStep1){
-        syncProtocol.readSyncStep1(decoder,enc,room.doc);   // "tell me what I'm missing": a read, so every role may do it
+        syncProtocol.readSyncStep1(decoder,enc,room.doc);   
     }
     else if(
         syncType===syncProtocol.messageYjsSyncStep2 ||
         syncType===syncProtocol.messageYjsUpdate
     ){
-        // Both of these WRITE to the document
+        
         const update=decoding.readVarUint8Array(decoder);
-        if(isEmptyUpdate(update)) return;   // nothing to write, so nothing to refuse
+        if(isEmptyUpdate(update)) return;  
 
         if(ws.role==="viewer"){
             if(!ws.warned){
@@ -250,7 +341,7 @@ const handleSync=(room,ws,decoder)=>{
             deny(ws,"document too large");
             return;
         }
-        Y.applyUpdate(room.doc,update,ws);   // ws becomes the update's origin
+        Y.applyUpdate(room.doc,update,ws);   
     }
     else{
         throw new Error("Unknown sync message type "+syncType);
@@ -258,6 +349,7 @@ const handleSync=(room,ws,decoder)=>{
     if(encoding.length(enc)>1) send(ws,encoding.toUint8Array(enc));
 };
 
+// Routes a browser message to document sync or presence
 const handleMessage=(room,ws,data)=>{
     try{
         if(!ws.role) return;    
@@ -268,7 +360,6 @@ const handleMessage=(room,ws,data)=>{
             handleSync(room,ws,decoder);
         }
         else if(type===MSG_AWARENESS){
-            // presence is allowed for every role, but it is cleaned first
             const cleaned = sanitizeAwareness(room,ws,decoding.readVarUint8Array(decoder));
             if (cleaned) 
                 {
@@ -281,6 +372,7 @@ const handleMessage=(room,ws,data)=>{
     }
 };
 
+// Cleans up after a socket leaves. The last one out saves and unloads the room
 const handleClose=async(room,ws)=>{
     if(room.destroyed) return; 
 
@@ -301,132 +393,152 @@ const handleClose=async(room,ws)=>{
   }
 };
 
+// Registers a new socket in its room and starts the sync
 const setupConnection=(ws,room)=>{
     ws.binaryType="arraybuffer";
-    room.conns.set(ws, new Set());
-    console.log(`[ws] join ${room.id} (${room.conns.size} clients)`);
+    room.conns.set(ws,new Set());
+    console.log(`[ws] join ${room.id} as ${ws.role} (${room.conns.size} clients)`);
     
     ws.isAlive=true;
-    ws.on("pong", () => (ws.isAlive = true));
-    ws.on("message", (data) => handleMessage(room, ws, data));
-    ws.on("close", () => 
+    ws.on("pong", ()=>(ws.isAlive=true));
+    ws.on("message", (data)=>handleMessage(room,ws,data));
+    ws.on("close",()=> 
         handleClose(room, ws).catch((e)=>
         console.error("[ws] close error",e.message)
         )
     );
-    ws.on("error", (err) => console.error("[ws] error:", err.message));
+    ws.on("error",(err)=>console.error("[ws] error:",err.message));
 
     //start the sync
     const enc = encoding.createEncoder();
-    encoding.writeVarUint(enc, MSG_SYNC);
-    syncProtocol.writeSyncStep1(enc, room.doc);
+    encoding.writeVarUint(enc,MSG_SYNC);
+    syncProtocol.writeSyncStep1(enc,room.doc);
     send(ws, encoding.toUint8Array(enc));
 
     //send the newcomer everyone current presence
     const states = room.awareness.getStates();
     if (states.size > 0) {
     const aenc = encoding.createEncoder();
-    encoding.writeVarUint(aenc, MSG_AWARENESS);
+    encoding.writeVarUint(aenc,MSG_AWARENESS);
     encoding.writeVarUint8Array(
       aenc,
-      awarenessProtocol.encodeAwarenessUpdate(room.awareness, Array.from(states.keys()))
+      awarenessProtocol.encodeAwarenessUpdate(room.awareness,Array.from(states.keys()))
     );
     send(ws, encoding.toUint8Array(aenc));
   }
 };
 
-const attachWebSocketServer = (httpServer) => {
-    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
+// Handles the WebSocket upgrade: checks origin, login and access before joining the room
+const attachWebSocketServer=(httpServer) => {
+    const wss = new WebSocketServer({noServer:true,maxPayload:MAX_MESSAGE_BYTES});
 
-        httpServer.on("upgrade", async (req, socket, head) => {
-        socket.on("error", (err) => console.error("[ws] socket error:", err.message));
+        httpServer.on("upgrade",async(req,socket,head)=>{
+        socket.on("error",(err)=>console.error("[ws] socket error:",err.message));
 
         try {
-        const { pathname } = new URL(req.url, "http://localhost");
+        const {pathname} = new URL(req.url,"http://localhost");
         const roomId = pathname.slice(1);
 
-        if (!isOriginAllowed(req)) return reject(socket, 403, "Forbidden");
+        if (!isOriginAllowed(req)) return reject(socket, 403,"Forbidden");
 
         const user = getUserFromRequest(req);
-        if (!user) return reject(socket, 401, "Unauthorized");
+        if (!user) return reject(socket,401,"Unauthorized");
 
-        if (!OBJECT_ID.test(roomId)) return reject(socket, 400, "Bad Request");
+        if (!OBJECT_ID.test(roomId)) return reject(socket,400,"Bad Request");
 
-        const role = await getRoleForNote(roomId, user.id);
-        if (!role) return reject(socket, 404, "Not Found");
+        const role = await getRoleForNote(roomId,user.id);
+        if (!role) return reject(socket,404,"Not Found");
 
-        const profile = await getProfile(user.id); // NEW (Phase 4)
+        const profile = await getProfile(user.id); 
         if (!profile) return reject(socket, 401, "Unauthorized");
 
         const room = await getRoom(roomId);
         if (!room) return reject(socket, 404, "Not Found");
 
         // Count this user's open tabs on this note
-        const mine = [...room.conns.keys()].filter((c) => c.userId === user.id);
+        const mine = [...room.conns.keys()].filter((c)=>c.userId===user.id);
         let open = mine.length;
-        if (open >= MAX_CONNS_PER_USER_PER_ROOM) {
+        if (open>=MAX_CONNS_PER_USER_PER_ROOM) {
             // Sockets that missed a heartbeat are dead (lost Wi-Fi, closed laptop): free their slots
-            mine.forEach((c) => {
-                if (c.isAlive === false) {
+            mine.forEach((c)=>{
+                if (c.isAlive===false) {
                     c.terminate();
                     open--;
                 }
             });
         }
-        if (open >= MAX_CONNS_PER_USER_PER_ROOM) return reject(socket, 429, "Too Many Requests");
+        if(open>=MAX_CONNS_PER_USER_PER_ROOM) return reject(socket,429,"Too Many Requests");
 
-        wss.handleUpgrade(req, socket, head, (ws) => {
-            if (room.destroyed) return ws.close(1013, "try again");
+        wss.handleUpgrade(req,socket,head,(ws)=>{
+            if(room.destroyed) return ws.close(1013,"try again");
             ws.userId = user.id;
             ws.role = role;
             ws.tokenExp = user.exp;
-            ws.userName = profile.name;       // NEW (Phase 4)
-            ws.color = colorFor(user.id);     // NEW (Phase 4)
+            ws.userName = profile.name;       
+            ws.color = colorFor(user.id);     
             setupConnection(ws, room);
         });
         }
-         catch (err) {
-        console.error("[ws] upgrade failed:", err.message);
-        reject(socket, 500, "Internal Server Error");
+        catch(err) {
+        console.error("[ws] upgrade failed:",err.message);
+        reject(socket, 500,"Internal Server Error");
         }
     });
 
-  const heartbeat = setInterval(() => {
-    const now = Math.floor(Date.now() / 1000);
+  const heartbeat = setInterval(()=>{
+    const now = Math.floor(Date.now()/1000);
 
-    wss.clients.forEach((ws) => {
-    if (ws.tokenExp && ws.tokenExp <= now) {
+    wss.clients.forEach((ws)=>{
+    if(ws.tokenExp && ws.tokenExp<=now) {
         ws.role = null;
         return ws.close(4001, "token expired");
     }
 
-    if (!ws.isAlive) return ws.terminate();
+    if(!ws.isAlive) return ws.terminate();
         ws.isAlive = false;
         ws.ping();
     });
-  }, HEARTBEAT_MS);
-  wss.on("close", () => clearInterval(heartbeat));
+  },HEARTBEAT_MS);
 
-  return wss;
+let resync = null;
+if(bus.enabled) {
+  resync=setInterval(()=>rooms.forEach((room)=>publishSync(room,1)),RESYNC_MS);
+  resync.unref();
+}
+
+wss.on("close",()=>{
+  clearInterval(heartbeat);
+  if (resync) clearInterval(resync);
+});
+return wss;
 };
 
-// Who is online in a note: one entry per USER, even if they have several tabs open
-const getPresence = (noteId) => {
-  const room = rooms.get(noteId);
-  if (!room) return [];
+// Who is online in a note: one entry per USER, across all servers
+const getPresence =(noteId)=>{
+  const room=rooms.get(noteId);
+  if(!room) return [];
 
   const byUser = new Map();
-  room.conns.forEach((_, ws) => {
-    const entry = byUser.get(ws.userId) || {
-      id: ws.userId,
-      name: ws.userName,
-      color: ws.color,
-      role: ws.role,
-      connections: 0,
-    };
+  const add = (id,name,color,role)=>{
+    const entry = byUser.get(id) || {id,name,color,role,connections:0};
     entry.connections += 1;
-    byUser.set(ws.userId, entry);
+    byUser.set(id,entry);
+  };
+
+  // Sockets connected to THIS server: always known, and their role is live
+  const localClientIds=new Set();
+  room.conns.forEach((ids,ws) => {
+    ids.forEach((cid)=>localClientIds.add(cid));
+    add(ws.userId,ws.userName,ws.color,ws.role);
   });
+
+  // Users on OTHER servers: known through the presence states relayed by Redis
+  room.awareness.getStates().forEach((state,clientID)=>{
+    if(localClientIds.has(clientID)) return; 
+    const u = state && state.user;
+    if (u && u.id) add(u.id,u.name,u.color,u.role);
+  });
+
   return [...byUser.values()];
 };
 

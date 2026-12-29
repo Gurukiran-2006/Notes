@@ -2,16 +2,15 @@ const Y=require("yjs");
 const Note=require("../models/notes");
 
 const TEXT_KEY="content";
+const SEED_CLIENT_ID=1;
 
-
-// MongoDB can hand back a Buffer or a BSON Binary; normalize both to a Uint8Array
 const toBytes = (value) => {
-  if (!value) return null;
-  if (typeof value.length === "function") {
-    // BSON Binary: .length() is the number of valid bytes
-    return new Uint8Array(value.buffer.subarray(0, value.length()));
+  if(!value) return null;
+  if(typeof value.length === "function") {
+    
+    return new Uint8Array(value.buffer.subarray(0,value.length()));
   }
-  return new Uint8Array(value); // Buffer or Uint8Array
+  return new Uint8Array(value); 
 };
 
 
@@ -28,26 +27,42 @@ const loadInto=async(noteId,doc)=>{
     }
 
     if(note.content){
-        doc.getText(TEXT_KEY).insert(0,note.content);
+        const seed=new Y.Doc();
+        seed.clientID=SEED_CLIENT_ID;
+        seed.getText(TEXT_KEY).insert(0,note.content);
+        Y.applyUpdate(doc,Y.encodeStateAsUpdate(seed));
+        seed.destroy();
         return {found:true,seeded:true};
     }
 
     return {found:true,seeded:false};
 };
 
-const MAX_DOC_BYTES = Number(process.env.MAX_DOC_MB || 6)*1024*1024
+const MAX_DOC_BYTES=Number(process.env.MAX_DOC_MB || 6)*1024*1024;
 
-const saveDoc = async (noteId, doc) => {
-  const state = Buffer.from(Y.encodeStateAsUpdate(doc));
+const saveDoc=async (noteId,doc,options={})=>{
 
-  if (state.length > MAX_DOC_BYTES) {
-    const err = new Error(`document is ${state.length} bytes, over the ${MAX_DOC_BYTES} byte limit`);
-    err.code = "DOC_TOO_LARGE";
+  //Merge what's already stored
+  if (options.mergeOrigin) {
+  const stored = await Note.findById(noteId).select("+ydocState");
+  if (!stored) return;                              
+  const storedState = toBytes(stored.ydocState);    
+  if (storedState && storedState.length > 0) {
+    Y.applyUpdate(doc, storedState, options.mergeOrigin);
+  }
+}
+
+  const state=Buffer.from(Y.encodeStateAsUpdate(doc));
+
+  if (state.length>MAX_DOC_BYTES){
+    const err=new Error(`document is ${state.length} bytes,over the ${MAX_DOC_BYTES} byte limit`);
+    err.code="DOC_TOO_LARGE";
     throw err;
   }
 
   const content = doc.getText(TEXT_KEY).toString();
-  await Note.updateOne({ _id: noteId }, { $set: { ydocState: state, content } });
+  await Note.updateOne({ _id: noteId },{$set:{ydocState:state,content} 
+  });
 };
 
 module.exports = {loadInto,saveDoc,MAX_DOC_BYTES};

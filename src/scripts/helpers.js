@@ -6,8 +6,9 @@ const { WebsocketProvider } = require("y-websocket");
 const decoding = require("lib0/decoding");
 
 const PORT = process.env.PORT || 5000;
-const HTTP = `http://127.0.0.1:${PORT}`;
-const WS = `ws://127.0.0.1:${PORT}`;
+const HOST = "127.0.0.1";
+const httpUrl = (port = PORT) => `http://${HOST}:${port}`;
+const wsUrl = (port = PORT) => `ws://${HOST}:${port}`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -28,16 +29,16 @@ const explain = (err) => err.cause?.code || err.cause?.message || err.message;
 let defaultCookie = ""; // the "main" test user (TEST_EMAIL)
 
 // Logs in as any user and returns that user's cookie string
-const loginAs = async (email, password) => {
+const loginAs = async (email, password, port = PORT) => {
   let res;
   try {
-    res = await fetch(`${HTTP}/auth/login`, {   // adjust the path if yours differs
+    res = await fetch(`${httpUrl(port)}/auth/login`, {   // adjust the path if yours differs
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
   } catch (err) {
-    throw new Error(`login request to ${HTTP} failed: ${explain(err)}`);
+    throw new Error(`login request to ${httpUrl(port)} failed: ${explain(err)}`);
   }
   assert.ok(res.ok, `login failed for ${email} (${res.status}): check the .env values and the route`);
   const cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
@@ -50,16 +51,17 @@ const login = async () => {
   return defaultCookie;
 };
 
-const apiAs = async (cookie, method, path, body) => {
+// port is optional: it picks which server instance receives the request
+const apiAs = async (cookie, method, path, body, port = PORT) => {
   let res;
   try {
-    res = await fetch(`${HTTP}${path}`, {
+    res = await fetch(`${httpUrl(port)}${path}`, {
       method,
       headers: { "Content-Type": "application/json", Cookie: cookie },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (err) {
-    throw new Error(`${method} ${path} failed: ${explain(err)}`);
+    throw new Error(`${method} ${path} (port ${port}) failed: ${explain(err)}`);
   }
   const data = await res.json().catch(() => ({}));
   return { status: res.status, data };
@@ -86,9 +88,10 @@ const withCookie = (cookie) =>
     }
   };
 
-const createClient = async (roomId, name = "client", cookie = defaultCookie) => {
+// port is optional: it picks which server instance the client connects to
+const createClient = async (roomId, name = "client", cookie = defaultCookie, port = PORT) => {
   const doc = new Y.Doc();
-  const provider = new WebsocketProvider(WS, roomId, doc, {
+  const provider = new WebsocketProvider(wsUrl(port), roomId, doc, {
     WebSocketPolyfill: withCookie(cookie),
     disableBc: true,
   });
@@ -106,11 +109,12 @@ const createClient = async (roomId, name = "client", cookie = defaultCookie) => 
 };
 
 // Returns the HTTP status of a WebSocket handshake (101 means it was accepted).
-// opts.cookie: "" for none (default is the main user's cookie), opts.origin: a fake Origin header
+// opts.cookie: "" for none (default is the main user's cookie), opts.origin: a fake Origin header,
+// opts.port: which server instance to try
 const rawUpgradeStatus = (roomId, opts = {}) =>
   new Promise((resolve) => {
     const cookie = "cookie" in opts ? opts.cookie : defaultCookie;
-    const ws = new WebSocket(`${WS}/${roomId}`, {
+    const ws = new WebSocket(`${wsUrl(opts.port || PORT)}/${roomId}`, {
       headers: cookie ? { Cookie: cookie } : {},
       origin: opts.origin,
     });
@@ -122,7 +126,9 @@ const rawUpgradeStatus = (roomId, opts = {}) =>
     ws.on("error", () => {});
   });
 
-  const toBytes = (data) =>
+// ---------- offline simulation (Phase 5) ----------
+
+const toBytes = (data) =>
   data instanceof ArrayBuffer
     ? new Uint8Array(data)
     : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -163,9 +169,9 @@ const goOnline = async (client) => {
 };
 
 // A bare WebSocket (no Yjs), resolved once it's open
-const openRaw = (roomId, cookie) =>
+const openRaw = (roomId, cookie, port = PORT) =>
   new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${WS}/${roomId}`, { headers: { Cookie: cookie } });
+    const ws = new WebSocket(`${wsUrl(port)}/${roomId}`, { headers: { Cookie: cookie } });
     ws.on("open", () => resolve(ws));
     ws.on("unexpected-response", (req, res) => reject(new Error("handshake status " + res.statusCode)));
     ws.on("error", reject);

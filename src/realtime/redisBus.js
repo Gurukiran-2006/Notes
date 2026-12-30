@@ -72,4 +72,7 @@ const publish = (roomId, type, payload) => {
   );
 };
 
-module.exports={enabled,init,subscribe,unsubscribe,publish};
+// The publisher connection, reused by the rate limiter (null when Redis is off)
+const client=()=>pub;
+
+module.exports={enabled,init,subscribe,unsubscribe,publish,client};

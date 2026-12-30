@@ -2,7 +2,9 @@ const helmet=require("helmet");
 const express=require("express");
 const cors=require("cors");
 const cookieParser=require("cookie-parser");
-const rateLimit = require("express-rate-limit");
+const crypto=require("crypto");
+const {getStats}=require("./realtime/wsServer");
+const {apiLimiter}=require("./utils/rateLimit");
 
 
 const authRouter=require("./routes/authRoutes");
@@ -10,9 +12,7 @@ const notesRouter=require("./routes/notesRouter");
 
 const app=express();
 
-if(process.env.NODE_ENV==="production"){
-    app.set("trust proxy",1);
-}
+if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
 
 app.use(helmet());
 
@@ -25,20 +25,6 @@ app.use(
 app.use(express.json());
 app.use(cookieParser());
 
-
-const authLimiter=rateLimit({
-    windowMs:15*60*1000,
-    limit:process.env.NODE_ENV === "production"?10:100,
-    skipSuccessfulRequests:true,
-    message:{
-        message:"Too many requests. Please try again later."
-    }
-});
-
-app.use("/auth/login", authLimiter);
-app.use("/auth/signup", authLimiter);
-
-
 app.get("/health", (req, res) => {
     res.json({
         status: "OK",
@@ -46,22 +32,31 @@ app.get("/health", (req, res) => {
     });
 });
 
+app.get("/internal/stats", (req, res) => {
+  const key = process.env.METRICS_KEY || "";
+  const given = String(req.get("x-metrics-key") || "");
+  const ok = key && given.length === key.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(key));
+  if(!ok) return res.status(404).json({ message: "Not found" });
+  res.json(getStats());
+});
+
+app.use(apiLimiter);
+
 app.use("/auth",authRouter);
 app.use("/notes",notesRouter);
 
 app.use((req,res)=>{
-res.status(400).json({
+res.status(404).json({
     message:"Route not found"
 });
 });
 
 //global error handlers
-
 app.use((err,req,res,next)=>{
     if(err.name==="CastError"){
         return res.status(400).json({message:"Invalid id"});
     }
-    console.err(err);
+    console.error(err);
     res.status(err.status||500).json({
         message:err.status?err.message:"Something went wrong",
     });

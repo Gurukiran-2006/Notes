@@ -11,6 +11,17 @@ const authProtocol=require("y-protocols/auth");
 const {loadInto,saveDoc,MAX_DOC_BYTES}=require("./persistence");
 const Note=require("../models/notes");
 const bus=require("./redisBus");
+const {monitorEventLoopDelay}=require("perf_hooks");
+const {hit,clientIpOf}=require("../utils/rateLimit");
+
+const WS_IP_PER_MIN = Number(process.env.WS_HANDSHAKES_PER_MIN_IP || 300);
+const WS_USER_PER_MIN = Number(process.env.WS_HANDSHAKES_PER_MIN_USER || 120);
+const MSG_BURST = Number(process.env.WS_MSG_BURST || 300);
+const MSG_PER_SEC = Number(process.env.WS_MSG_PER_SEC || 100);
+
+const LOOP_RESOLUTION_MS = 10;
+const loopDelay = monitorEventLoopDelay({resolution:LOOP_RESOLUTION_MS});
+loopDelay.enable();
 
 
 const MSG_SYNC=0;
@@ -54,10 +65,11 @@ const send=(ws,message)=>{
     });
 };
 
-const reject=(socket,code,text)=>{
-    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
-    socket.destroy();
-}
+const reject = (socket, code, text, retryAfter) => {
+  const extra = retryAfter ? `Retry-After: ${retryAfter}\r\n` : "";
+  socket.write(`HTTP/1.1 ${code} ${text}\r\n${extra}Connection: close\r\n\r\n`);
+  socket.destroy();
+};
 
 // Saves shortly after the last change, but never waits longer than SAVE_MAX_WAIT_MS while people keep typing
 const scheduleSave=(room,delay=SAVE_DEBOUNCE_MS)=>{
@@ -349,8 +361,26 @@ const handleSync=(room,ws,decoder)=>{
     if(encoding.length(enc)>1) send(ws,encoding.toUint8Array(enc));
 };
 
+// Token bucket: each message costs one token, and tokens refill over time
+const takeToken = (ws)=>{
+  const now = Date.now();
+  ws.tokens = Math.min(MSG_BURST, ws.tokens + ((now - ws.bucketAt) / 1000) * MSG_PER_SEC);
+  ws.bucketAt = now;
+  if(ws.tokens<1) return false;
+  ws.tokens -= 1;
+  return true;
+};
+
 // Routes a browser message to document sync or presence
 const handleMessage=(room,ws,data)=>{
+   if(!ws.role) return;
+
+    if(!takeToken(ws)){
+      console.warn(`[ws] message rate limit:closing ${ws.userId} on ${room.id}`);
+      ws.role = null; 
+      return ws.close(4029,"rate limit");
+    }
+
     try{
         if(!ws.role) return;    
         const decoder=decoding.createDecoder(new Uint8Array(data));
@@ -399,6 +429,9 @@ const setupConnection=(ws,room)=>{
     room.conns.set(ws,new Set());
     console.log(`[ws] join ${room.id} as ${ws.role} (${room.conns.size} clients)`);
     
+    ws.tokens = MSG_BURST;
+    ws.bucketAt = Date.now();
+
     ws.isAlive=true;
     ws.on("pong", ()=>(ws.isAlive=true));
     ws.on("message", (data)=>handleMessage(room,ws,data));
@@ -440,9 +473,15 @@ const attachWebSocketServer=(httpServer) => {
         const roomId = pathname.slice(1);
 
         if (!isOriginAllowed(req)) return reject(socket, 403,"Forbidden");
+        
+        const ipHit = await hit(`rl:ws-ip:${clientIpOf(req)}`,60);
+        if (ipHit.count>WS_IP_PER_MIN) return reject(socket,429,"Too Many Requests",ipHit.ttl);
 
         const user = getUserFromRequest(req);
         if (!user) return reject(socket,401,"Unauthorized");
+        
+        const userHit = await hit(`rl:ws-user:${user.id}`, 60);
+        if (userHit.count > WS_USER_PER_MIN) return reject(socket, 429, "Too Many Requests", userHit.ttl);
 
         if (!OBJECT_ID.test(roomId)) return reject(socket,400,"Bad Request");
 
@@ -542,4 +581,28 @@ const getPresence =(noteId)=>{
   return [...byUser.values()];
 };
 
-module.exports={attachWebSocketServer,flushAllRooms,closeRoom,updateAccess,getPresence};
+// Live numbers for the load test (reached through /internal/stats)
+const getStats =()=>{
+  const mem = process.memoryUsage();
+  let connections = 0;
+  rooms.forEach((room)=>{
+    connections += room.conns.size;
+  });
+
+  // The histogram includes the 10 ms timer interval itself, so subtract it to get the actual lag
+  const lag = (ns)=>Math.max(0, Math.round((ns / 1e6 - LOOP_RESOLUTION_MS)*10)/10);
+  const mb = (bytes)=>Math.round((bytes / 1048576) * 10)/10;
+
+  const stats={
+    rooms: rooms.size,
+    connections,
+    heapUsedMB: mb(mem.heapUsed),
+    rssMB: mb(mem.rss),
+    loopLagMs: { p50: lag(loopDelay.percentile(50)), p99: lag(loopDelay.percentile(99)), max: lag(loopDelay.max) },
+    uptimeSec: Math.round(process.uptime()),
+  };
+  loopDelay.reset();
+  return stats;
+};
+
+module.exports={attachWebSocketServer,flushAllRooms,closeRoom,updateAccess,getPresence,getStats};

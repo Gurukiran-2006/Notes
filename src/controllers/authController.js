@@ -2,6 +2,12 @@ const bcrypt=require("bcrypt");
 const User=require("../models/user");
 const jwt=require("jsonwebtoken");
 
+const cookieFlags={
+  httpOnly: true,
+  secure: process.env.COOKIE_SECURE === "true",   // true in production over HTTPS
+  sameSite: process.env.COOKIE_SAMESITE || "lax", // "none" only if the frontend is on a different site (needs secure)
+};
+
 const signup=async(req,res)=>{
     try{
      const {name,email,password}=req.body;

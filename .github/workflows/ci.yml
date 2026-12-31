@@ -1,0 +1,74 @@
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PORT: "5000"
+      PORT2: "5001"
+      TEST_EMAIL: ci-user-a@example.com
+      TEST_PASSWORD: CiPassword-A-123
+      TEST_EMAIL_B: ci-user-b@example.com
+      TEST_PASSWORD_B: CiPassword-B-123
+      CLIENT_ORIGINS: http://localhost:5173
+      TEST_REDIS_CONTAINER: notes-redis-1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Create the Docker env file
+        run: |
+          cp .env.docker.example .env.docker
+          sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env.docker
+          {
+            echo "RESYNC_MS=5000"
+            echo "WS_HANDSHAKES_PER_MIN_IP=100000"
+            echo "WS_HANDSHAKES_PER_MIN_USER=100000"
+          } >> .env.docker
+
+      - name: Start the stack
+        run: docker compose up -d --build --wait
+
+      - name: Create test users
+        run: node src/scripts/seedTestUsers.js
+
+      - name: Smoke test through Nginx (HTTP and WebSocket)
+        run: |
+          curl -fsS http://127.0.0.1:8080/ready
+          PORT=8080 node src/scripts/testSync.js
+
+      - name: Functional tests
+        run: |
+          for t in testSync testPersistence testAuth testPresence testOffline testCluster; do
+            echo "=== $t ==="
+            node src/scripts/$t.js
+          done
+
+      - name: Rate limit tests (with the default limits restored)
+        run: |
+          sed -i '/^WS_HANDSHAKES_PER_MIN/d' .env.docker
+          docker compose up -d --force-recreate --wait app1 app2
+          docker compose exec -T redis redis-cli FLUSHALL
+          node src/scripts/testRateLimit.js
+
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Clean up
+        if: always()
+        run: docker compose down -v

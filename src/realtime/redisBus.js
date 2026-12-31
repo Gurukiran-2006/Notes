@@ -75,4 +75,8 @@ const publish = (roomId, type, payload) => {
 // The publisher connection, reused by the rate limiter (null when Redis is off)
 const client=()=>pub;
 
-module.exports={enabled,init,subscribe,unsubscribe,publish,client};
+// True when this server's Redis connections are up
+const isReady=()=>
+  pub!==null && sub!==null && pub.status==="ready" && sub.status==="ready";
+
+module.exports={enabled,init,subscribe,unsubscribe,publish,client,isReady};

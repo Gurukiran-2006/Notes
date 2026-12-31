@@ -5,6 +5,8 @@ const cookieParser=require("cookie-parser");
 const crypto=require("crypto");
 const {getStats}=require("./realtime/wsServer");
 const {apiLimiter}=require("./utils/rateLimit");
+const mongoose=require("mongoose");
+const bus=require("./realtime/redisBus");
 
 
 const authRouter=require("./routes/authRoutes");
@@ -16,12 +18,13 @@ if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
 
 app.use(helmet());
 
-app.use(
-    cors({
-    origin:process.env.CLIENT_URL||"http://localhost:5173",
-    credentials:true
+const allowedOrigins=(process.env.CLIENT_ORIGINS || "").split(",").map((s)=>s.trim()).filter(Boolean);
+app.use(cors({
+    origin:allowedOrigins.length ? allowedOrigins : true,
+    credentials: true 
 })
 );
+
 app.use(express.json());
 app.use(cookieParser());
 
@@ -38,6 +41,13 @@ app.get("/internal/stats", (req, res) => {
   const ok = key && given.length === key.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(key));
   if(!ok) return res.status(404).json({ message: "Not found" });
   res.json(getStats());
+});
+
+app.get("/ready", (req, res) => {
+  const db = mongoose.connection.readyState === 1;
+  const redis = !bus.enabled ? "off" : bus.isReady() ? "up" : "down";
+  
+  res.status(db ? 200 : 503).json({ status: db ? "ready" : "not ready", mongo: db ? "up" : "down", redis });
 });
 
 app.use(apiLimiter);

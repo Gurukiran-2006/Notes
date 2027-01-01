@@ -79,4 +79,4 @@ const client=()=>pub;
 const isReady=()=>
   pub!==null && sub!==null && pub.status==="ready" && sub.status==="ready";
 
-module.exports={enabled,init,subscribe,unsubscribe,publish,client,isReady};
+module.exports={enabled,init,subscribe,unsubscribe,publish,client,isReady,SERVER_ID};

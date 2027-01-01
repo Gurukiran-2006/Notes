@@ -42,6 +42,10 @@ const DB_ORIGIN = Symbol("db");
 const EMPTY = new Uint8Array(0);
 const RESYNC_MS = Number(process.env.RESYNC_MS || 30000);
 
+const ROSTER_TTL_SEC=120;      
+const ROSTER_STALE_MS=45000;  
+const ROSTER_REFRESH_MS=15000;
+
 bus.init();
 
 const HEARTBEAT_MS = Number(process.env.WS_HEARTBEAT_MS || 15000);
@@ -56,6 +60,7 @@ const MAX_CONNS_PER_USER_PER_ROOM = 5; // browser tabs per user per note
 
 const rooms=new Map();
 const loading=new Map();
+let lastPresenceWarn=0;
 
 const send=(ws,message)=>{
     if(ws.readyState!==WebSocket.OPEN) return;
@@ -134,6 +139,7 @@ const createRoom=async(id)=>{
         destroyed:false,
         dirty:false,
         timer:null,
+        rosterTimer:null,
         locked: false,   
         firstDirtyAt:0,
         saving:Promise.resolve(),
@@ -203,9 +209,49 @@ const getRoom=(id)=>{
     return pending;
 };
 
+// Who is connected to THIS server for a note (one entry per user)
+const localRoster=(room)=>{
+  const byUser=new Map();
+  room.conns.forEach((_,ws)=>{
+    const entry=byUser.get(ws.userId) || {id:ws.userId,name:ws.userName,color:ws.color,role:ws.role,connections:0};
+    entry.connections+=1;
+    byUser.set(ws.userId,entry);
+  });
+  return [...byUser.values()];
+};
+
+// Writes this server's list to Redis so any server can answer /presence
+const publishRoster=(room)=>{
+  const redis=bus.client();
+  if(!redis) return;
+  const key=`presence:${room.id}`;
+  const roster=localRoster(room);
+  const pending=roster.length
+    ? redis.multi().hset(key,bus.SERVER_ID,JSON.stringify({at:Date.now(),users:roster})).expire(key,ROSTER_TTL_SEC).exec()
+    : redis.hdel(key,bus.SERVER_ID);
+  pending.catch(()=>{});
+};
+
+// Groups bursts of joins and leaves into one write
+const scheduleRoster=(room)=>{
+  if(!bus.enabled || room.rosterTimer || room.destroyed) return;
+  room.rosterTimer=setTimeout(()=>{
+    room.rosterTimer=null;
+    if(!room.destroyed) publishRoster(room);
+  },100);
+};
+
+const clearRoster=(room)=>{
+  clearTimeout(room.rosterTimer);
+  room.rosterTimer=null;
+  const redis=bus.client();
+  if(redis) redis.hdel(`presence:${room.id}`,bus.SERVER_ID).catch(()=>{});
+};
+
 // Frees a room's memory and leaves its Redis channel. Save first
 const destroyRoom=(room)=>{
       room.destroyed=true;
+      clearRoster(room);
       clearTimeout(room.timer);
       bus.unsubscribe(room.id);
       rooms.delete(room.id);
@@ -233,6 +279,7 @@ const applyAccess =(room,note)=>{
       ws.role=role;
     }
   });
+  scheduleRoster(room);
 };
 
 // Another server changed sharing: reload it from MongoDB and apply it here
@@ -408,6 +455,7 @@ const handleClose=async(room,ws)=>{
 
     const ids=room.conns.get(ws);
     room.conns.delete(ws);
+    scheduleRoster(room);
     if(ids){
         awarenessProtocol.removeAwarenessStates(room.awareness,Array.from(ids),null);
     }
@@ -427,6 +475,7 @@ const handleClose=async(room,ws)=>{
 const setupConnection=(ws,room)=>{
     ws.binaryType="arraybuffer";
     room.conns.set(ws,new Set());
+    scheduleRoster(room);
     console.log(`[ws] join ${room.id} as ${ws.role} (${room.conns.size} clients)`);
     
     ws.tokens = MSG_BURST;
@@ -463,7 +512,10 @@ const setupConnection=(ws,room)=>{
 
 // Handles the WebSocket upgrade: checks origin, login and access before joining the room
 const attachWebSocketServer=(httpServer) => {
-    const wss = new WebSocketServer({noServer:true,maxPayload:MAX_MESSAGE_BYTES});
+    const wss = new WebSocketServer({
+      noServer:true,
+      maxPayload:MAX_MESSAGE_BYTES
+    });
 
         httpServer.on("upgrade",async(req,socket,head)=>{
         socket.on("error",(err)=>console.error("[ws] socket error:",err.message));
@@ -472,27 +524,27 @@ const attachWebSocketServer=(httpServer) => {
         const {pathname} = new URL(req.url,"http://localhost");
         const roomId = pathname.slice(1);
 
-        if (!isOriginAllowed(req)) return reject(socket, 403,"Forbidden");
+        if(!isOriginAllowed(req)) return reject(socket, 403,"Forbidden");
         
         const ipHit = await hit(`rl:ws-ip:${clientIpOf(req)}`,60);
-        if (ipHit.count>WS_IP_PER_MIN) return reject(socket,429,"Too Many Requests",ipHit.ttl);
+        if(ipHit.count>WS_IP_PER_MIN) return reject(socket,429,"Too Many Requests",ipHit.ttl);
 
         const user = getUserFromRequest(req);
-        if (!user) return reject(socket,401,"Unauthorized");
+        if(!user) return reject(socket,401,"Unauthorized");
         
         const userHit = await hit(`rl:ws-user:${user.id}`, 60);
-        if (userHit.count > WS_USER_PER_MIN) return reject(socket, 429, "Too Many Requests", userHit.ttl);
+        if(userHit.count > WS_USER_PER_MIN) return reject(socket, 429, "Too Many Requests", userHit.ttl);
 
-        if (!OBJECT_ID.test(roomId)) return reject(socket,400,"Bad Request");
+        if(!OBJECT_ID.test(roomId)) return reject(socket,400,"Bad Request");
 
         const role = await getRoleForNote(roomId,user.id);
-        if (!role) return reject(socket,404,"Not Found");
+        if(!role) return reject(socket,404,"Not Found");
 
         const profile = await getProfile(user.id); 
-        if (!profile) return reject(socket, 401, "Unauthorized");
+        if(!profile) return reject(socket, 401, "Unauthorized");
 
         const room = await getRoom(roomId);
-        if (!room) return reject(socket, 404, "Not Found");
+        if(!room) return reject(socket, 404, "Not Found");
 
         // Count this user's open tabs on this note
         const mine = [...room.conns.keys()].filter((c)=>c.userId===user.id);
@@ -539,46 +591,69 @@ const attachWebSocketServer=(httpServer) => {
     });
   },HEARTBEAT_MS);
 
-let resync = null;
-if(bus.enabled) {
+let resync=null;
+let rosterRefresh=null;
+
+if(bus.enabled){
   resync=setInterval(()=>rooms.forEach((room)=>publishSync(room,1)),RESYNC_MS);
   resync.unref();
+
+  rosterRefresh=setInterval(()=>rooms.forEach((room)=>{ if(room.conns.size) publishRoster(room); }),ROSTER_REFRESH_MS);
+  rosterRefresh.unref();
 }
 
 wss.on("close",()=>{
   clearInterval(heartbeat);
-  if (resync) clearInterval(resync);
+  if(resync) clearInterval(resync);
+  if(rosterRefresh) clearInterval(rosterRefresh);
 });
+
 return wss;
 };
 
-// Who is online in a note: one entry per USER, across all servers
-const getPresence =(noteId)=>{
-  const room=rooms.get(noteId);
-  if(!room) return [];
-
-  const byUser = new Map();
-  const add = (id,name,color,role)=>{
-    const entry = byUser.get(id) || {id,name,color,role,connections:0};
-    entry.connections += 1;
-    byUser.set(id,entry);
+// Who is online in a note, across all servers. Works on any server, even one with no sockets for the note
+const getPresence=async(noteId)=>{
+  const byUser=new Map();
+  const add=(u)=>{
+    const entry=byUser.get(u.id) || {id:u.id,name:u.name,color:u.color,role:u.role,connections:0};
+    entry.connections+=u.connections;
+    byUser.set(u.id,entry);
   };
 
-  // Sockets connected to THIS server: always known, and their role is live
-  const localClientIds=new Set();
-  room.conns.forEach((ids,ws) => {
-    ids.forEach((cid)=>localClientIds.add(cid));
-    add(ws.userId,ws.userName,ws.color,ws.role);
-  });
+  // This server: always accurate, roles are live
+  const room=rooms.get(noteId);
+  if(room) localRoster(room).forEach(add);
 
-  // Users on OTHER servers: known through the presence states relayed by Redis
-  room.awareness.getStates().forEach((state,clientID)=>{
-    if(localClientIds.has(clientID)) return; 
-    const u = state && state.user;
-    if (u && u.id) add(u.id,u.name,u.color,u.role);
-  });
+// The other servers: their lists live in Redis
+const redis=bus.client();
+if(redis){
+  try{
+    const all=await redis.hgetall(`presence:${noteId}`);
+    const now=Date.now();
+    Object.entries(all).forEach(([serverId,json])=>{
+      if(serverId===bus.SERVER_ID) return;
 
-  return [...byUser.values()];
+      let entry;
+      try{
+        entry=JSON.parse(json);
+      }
+      catch(err){
+        return;   
+      }
+      if(!entry || !Array.isArray(entry.users)) return;
+      if(now-entry.at>ROSTER_STALE_MS) return;   
+      entry.users.forEach(add);
+    });
+  }
+  catch(err){
+    const now=Date.now();
+    if(now-lastPresenceWarn>10000){
+      lastPresenceWarn=now;
+      console.warn("[presence] Redis unavailable, showing only this server's users:", err.message || err.code || err);
+    }
+  }
+}
+return [...byUser.values()];
 };
 
 // Live numbers for the load test (reached through /internal/stats)

@@ -83,10 +83,14 @@ const { sleep, waitFor, loginAs, apiAs, createClient, rawUpgradeStatus } = requi
 
   // 6. REST presence groups several tabs of one user
   const a2 = await createClient(noteId, "A2", cookieA);
-  const list = await online();
-  assert.strictEqual(list.length, 2, "expected two distinct users");
-  const owner = list.find((u) => u.role === "owner");
-  assert.strictEqual(owner.connections, 2);
+  let list = [];
+  assert.ok(
+    await waitFor(async () => {
+      list = await online();
+      return list.length === 2 && list.find((u) => u.role === "owner")?.connections === 2;
+    }, 4000),
+    `unexpected /presence answer: ${JSON.stringify(list)}`
+  );
   assert.ok(list.every((u) => u.name && u.color && !("email" in u)));
   console.log("PASS 6: /presence lists one entry per user, with a tab count");
 
@@ -97,10 +101,14 @@ const { sleep, waitFor, loginAs, apiAs, createClient, rawUpgradeStatus } = requi
     await waitFor(() => !a.provider.awareness.getStates().has(bClientId)),
     "B's presence stayed after leaving"
   );
-  assert.strictEqual((await online()).length, 1);
+  assert.ok(
+    await waitFor(async () => (await online()).length === 1, 4000),
+    "/presence still lists the user who left"
+  );
   console.log("PASS 7: leaving removes the user's presence");
 
-  // 8. Connection cap per user per note (A already has 2 tabs)
+  // 8. Connection cap per user per note (A already has 2 tabs).
+  // The cap is per server, so this check only makes sense when talking to ONE server directly.
   const extra = [];
   for (let i = 0; i < 3; i++) extra.push(await createClient(noteId, `X${i}`, cookieA));
   assert.strictEqual(await rawUpgradeStatus(noteId, { cookie: cookieA }), 429);

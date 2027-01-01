@@ -3,8 +3,10 @@ const mongoose=require("mongoose");
 const User = require("../models/user");
 const {closeRoom,updateAccess,getPresence}=require("../realtime/wsServer");
 
-const getNotePresence = (req, res) => {
-  res.json({ online: getPresence(String(req.note._id)) });
+const getNotePresence = async (req, res)=>{
+  res.json({ 
+    online: await getPresence(String(req.note._id)) 
+});
 };
 
 const createNotes=async(req,res)=>{
